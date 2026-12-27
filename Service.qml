@@ -13,6 +13,8 @@ Item {
   // Config/state exposed to panel
   property var accounts: []
   property int totalUnread: 0
+  property string totalUnreadText: "0"
+  property bool hasMoreUnread: false
   property string statusMessage: ""
   property bool helperReady: false
   property string selectedAccount: ""
@@ -252,6 +254,8 @@ Item {
     if (obj.type === "state") {
       root.accounts = Array.isArray(obj.accounts) ? obj.accounts : []
       root.totalUnread = Number(obj.totalUnread || 0)
+      root.totalUnreadText = String(obj.totalUnreadText || root.totalUnread)
+      root.hasMoreUnread = !!obj.hasMoreUnread
       ensureSelectedAccount()
       // first state after startup means we've synced/backlog seen; allow future new_mail notifications only.
       _suppressNotificationsUntilState = false

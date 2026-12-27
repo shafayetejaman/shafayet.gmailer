@@ -504,7 +504,7 @@ Item {
               Layout.fillWidth: true
               spacing: Style.spacing.sm
               Text { textFormat: Text.PlainText; text: strings.t("title"); color: Commons.Color.menu.text; font.family: Style.font.menuFamily; font.pixelSize: Style.font.title; font.bold: true }
-              Text { textFormat: Text.PlainText; text: "(" + String(service ? service.totalUnread : 0) + ")"; color: Util.alpha(Commons.Color.menu.text, 0.75); font.family: Style.font.menuFamily; font.pixelSize: Style.font.body }
+              Text { textFormat: Text.PlainText; text: "(" + String(service ? (service.totalUnreadText || service.totalUnread) : 0) + ")"; color: Util.alpha(Commons.Color.menu.text, 0.75); font.family: Style.font.menuFamily; font.pixelSize: Style.font.body }
             }
 
             // Account tabs centered in the title bar.
@@ -537,7 +537,7 @@ Item {
                     verticalPadding: Style.space(5)
                     selected: root.groupMode === "all"
                     bordered: true
-                    text: strings.t("tab.all") + " (" + String(service ? service.totalUnread : 0) + ")"
+                    text: strings.t("tab.all") + " (" + String(service ? (service.totalUnreadText || service.totalUnread) : 0) + ")"
                     onClicked: root.selectTab("__all__")
                   }
 
@@ -547,6 +547,7 @@ Item {
                       required property var modelData
                       readonly property string email: modelData ? String(modelData.email || "") : ""
                       readonly property int unread: modelData ? Number(modelData.unreadCount || 0) : 0
+                      readonly property string unreadText: modelData && modelData.unreadCountText ? String(modelData.unreadCountText) : String(unread)
                       foreground: Commons.Color.menu.text
                       accent: Commons.Color.menu.selectedText
                       fontFamily: Style.font.menuFamily
@@ -555,7 +556,7 @@ Item {
                       verticalPadding: Style.space(5)
                       selected: root.groupMode === "single" && root.selectedAccount === email
                       bordered: true
-                      text: email + " (" + unread + ")"
+                      text: email + " (" + unreadText + ")"
                       onClicked: root.selectTab(email)
                     }
                   }
