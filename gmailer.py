@@ -327,6 +327,65 @@ def _header_map(payload: dict[str, Any]) -> dict[str, str]:
     return headers
 
 
+def _part_header(part: dict[str, Any], header_name: str) -> str:
+    wanted = header_name.lower()
+    for h in (part.get("headers") or []):
+        if (h.get("name") or "").lower() == wanted:
+            return h.get("value") or ""
+    return ""
+
+
+def collect_attachments(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect attachment/inline-image parts. Never returns body data."""
+    out: list[dict[str, Any]] = []
+    if not isinstance(payload, dict):
+        return out
+
+    def walk(part: dict[str, Any]) -> None:
+        if not isinstance(part, dict):
+            return
+        filename = (part.get("filename") or "").strip()
+        body = part.get("body") or {}
+        attachment_id = body.get("attachmentId")
+        mime = (part.get("mimeType") or "application/octet-stream").strip() or "application/octet-stream"
+        content_id = _part_header(part, "Content-ID").strip().strip("<>")
+        disposition = _part_header(part, "Content-Disposition").lower()
+        is_inline = "inline" in disposition or bool(content_id) or mime.lower().startswith("image/")
+        size = body.get("size")
+        # Include named attachments, or inline images with attachment ids/data refs.
+        if filename or attachment_id or (mime.lower().startswith("image/") and (attachment_id or body.get("data"))):
+            if not filename:
+                ext = mime.split("/", 1)[1].split(";", 1)[0].strip() if "/" in mime else "bin"
+                if ext == "jpeg":
+                    ext = "jpg"
+                filename = f"image.{ext or 'bin'}"
+            out.append({
+                "filename": filename,
+                "mimeType": mime,
+                "size": int(size) if isinstance(size, (int, float)) else 0,
+                "attachmentId": attachment_id if isinstance(attachment_id, str) else "",
+                "partId": str(part.get("partId") or ""),
+                "isInline": bool(is_inline),
+                "isImage": mime.lower().startswith("image/"),
+                "contentId": content_id,
+            })
+        for child in part.get("parts") or []:
+            if isinstance(child, dict):
+                walk(child)
+
+    walk(payload)
+    # Deduplicate by attachmentId+filename+partId
+    seen = set()
+    uniq = []
+    for a in out:
+        k = (a.get("attachmentId"), a.get("filename"), a.get("partId"))
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(a)
+    return uniq
+
+
 def get_message_metadata(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, Any] | None:
     try:
         resp = gmail_get_valid("GET", f"/messages/{urllib.parse.quote(msg_id, safe='')}", cfg, email,
@@ -350,6 +409,100 @@ def get_message_metadata(cfg: dict[str, Any], email: str, msg_id: str) -> dict[s
         "snippet": resp.get("snippet", "") or "",
         "labelIds": resp.get("labelIds", []) or [],
     }
+
+
+ATTACH_CACHE_DIR = STATE_DIR / "attachments"
+
+
+def _safe_filename(name: str) -> str:
+    name = (name or "attachment").strip().replace(chr(0), "")
+    name = os.path.basename(name.replace("\\", "/"))
+    # keep simple safe chars
+    cleaned = "".join(c for c in name if c.isalnum() or c in " ._-()[]")
+    cleaned = cleaned.strip(" .") or "attachment"
+    return cleaned[:120]
+
+
+def _attachment_cache_path(email: str, msg_id: str, attachment_id: str, filename: str) -> Path:
+    safe_email = "".join(c for c in email if c.isalnum() or c in ".@_-") or hashlib.sha256(email.encode()).hexdigest()[:16]
+    safe_msg = "".join(c for c in msg_id if c.isalnum() or c in "._-") or hashlib.sha256(msg_id.encode()).hexdigest()[:16]
+    safe_att = hashlib.sha256(((attachment_id or "") + "|" + filename).encode("utf-8", errors="replace")).hexdigest()[:24]
+    d = ATTACH_CACHE_DIR / safe_email / safe_msg
+    d.mkdir(parents=True, exist_ok=True)
+    return d / (safe_att + "-" + _safe_filename(filename))
+
+
+def fetch_attachment_bytes(cfg: dict[str, Any], email: str, msg_id: str, attachment_id: str) -> bytes:
+    resp = gmail_get_valid("GET",
+        f"/messages/{urllib.parse.quote(msg_id, safe='')}/attachments/{urllib.parse.quote(attachment_id, safe='')}",
+        cfg, email, params={"fields": "data,size"})
+    data = resp.get("data")
+    if not isinstance(data, str) or not data:
+        return b""
+    pad = "=" * ((4 - len(data) % 4) % 4)
+    return base64.urlsafe_b64decode((data + pad).encode("ascii"))
+
+
+def _find_part_by_id(payload: dict[str, Any], part_id: str) -> dict[str, Any] | None:
+    if not isinstance(payload, dict):
+        return None
+    if str(payload.get("partId") or "") == str(part_id):
+        return payload
+    for child in payload.get("parts") or []:
+        if isinstance(child, dict):
+            found = _find_part_by_id(child, part_id)
+            if found:
+                return found
+    return None
+
+
+def materialize_attachment(cfg: dict[str, Any], email: str, msg_id: str, attachment: dict[str, Any], *, download: bool = False) -> str:
+    """Return local file path for an attachment, fetching/caching as needed."""
+    attachment_id = str(attachment.get("attachmentId") or "")
+    filename = _safe_filename(str(attachment.get("filename") or "attachment"))
+    part_id = str(attachment.get("partId") or "")
+    if download:
+        target_dir = Path(os.path.expanduser("~/Downloads"))
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / filename
+        if target.exists():
+            stem = target.stem
+            suf = target.suffix
+            for i in range(1, 1000):
+                cand = target_dir / f"{stem}-{i}{suf}"
+                if not cand.exists():
+                    target = cand
+                    break
+    else:
+        cache_key = attachment_id or ("part:" + part_id)
+        target = _attachment_cache_path(email, msg_id, cache_key, filename)
+        if target.exists() and target.stat().st_size > 0:
+            return str(target)
+
+    data = b""
+    if attachment_id:
+        data = fetch_attachment_bytes(cfg, email, msg_id, attachment_id)
+    elif part_id:
+        resp = gmail_get_valid("GET", f"/messages/{urllib.parse.quote(msg_id, safe='')}", cfg, email,
+                               params={"format": "full", "fields": "payload"})
+        part = _find_part_by_id(resp.get("payload") or {}, part_id)
+        body = (part or {}).get("body") or {}
+        b64 = body.get("data")
+        if isinstance(b64, str) and b64:
+            pad = "=" * ((4 - len(b64) % 4) % 4)
+            data = base64.urlsafe_b64decode((b64 + pad).encode("ascii"))
+    if not data and not attachment_id and not part_id:
+        raise ApiError(400, "missing attachment reference")
+
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, target)
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    return str(target)
 
 
 def decode_base64url(data: str) -> str:
@@ -469,7 +622,7 @@ def extract_text_from_payload(payload: dict[str, Any], *, display: bool = False)
 
 
 def get_message_full(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, Any] | None:
-    """Fetch a full message. Returns headers, combined text (codes) and display text (preview)."""
+    """Fetch a full message. Returns headers, combined text (codes), display text and attachments."""
     try:
         resp = gmail_get_valid("GET", f"/messages/{urllib.parse.quote(msg_id, safe='')}", cfg, email,
                                params={"format": "full",
@@ -480,6 +633,7 @@ def get_message_full(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, 
         raise
     payload = resp.get("payload") or {}
     headers = _header_map(payload)
+    attachments = collect_attachments(payload)
     return {
         "id": resp.get("id", msg_id),
         "threadId": resp.get("threadId", ""),
@@ -490,6 +644,7 @@ def get_message_full(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, 
         "snippet": resp.get("snippet", "") or "",
         "bodyText": extract_text_from_payload(payload),
         "displayText": extract_text_from_payload(payload, display=True),
+        "attachments": attachments,
     }
 
 
@@ -1527,10 +1682,33 @@ def daemon_loop() -> int:
                                 "subject": msg.get("subject", ""),
                                 "date": msg.get("date", ""),
                                 "bodyText": msg.get("displayText", "") or msg.get("bodyText", "") or msg.get("snippet", ""),
+                                "attachments": msg.get("attachments", []) or [],
                             })
                         else:
                             emit({"type": "message_body_error", "account": email, "id": msg_id,
                                   "requestId": request_id, "message": "unknown account or message"})
+                    elif action == "open_attachment":
+                        email = cmd.get("account")
+                        msg_id = cmd.get("id")
+                        attachment = cmd.get("attachment") if isinstance(cmd.get("attachment"), dict) else {}
+                        request_id = cmd.get("requestId")
+                        download = bool(cmd.get("download"))
+                        open_external = bool(cmd.get("openExternal", True))
+                        if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes and isinstance(attachment, dict):
+                            try:
+                                path_out = materialize_attachment(cfg, email, msg_id, attachment, download=download)
+                                if download:
+                                    emit({"type": "attachment_saved", "account": email, "id": msg_id, "requestId": request_id, "path": path_out, "filename": attachment.get("filename", "")})
+                                else:
+                                    emit({"type": "attachment_ready", "account": email, "id": msg_id, "requestId": request_id, "path": path_out, "filename": attachment.get("filename", ""), "mimeType": attachment.get("mimeType", ""), "attachmentId": attachment.get("attachmentId", ""), "partId": attachment.get("partId", ""), "openExternal": open_external})
+                            except ApiError as e:
+                                emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": format_api_error(e)})
+                            except NetworkError:
+                                emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Network error"})
+                            except Exception:
+                                emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Could not open attachment"})
+                        else:
+                            emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": "unknown attachment"})
                     else:
                         emit({"type": "error", "message": "unknown command"})
         else:

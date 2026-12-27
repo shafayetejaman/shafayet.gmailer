@@ -175,3 +175,13 @@ function findIndexById(messages, account, id) {
   }
   return -1;
 }
+
+function humanSize(bytes) {
+  var n = Number(bytes || 0);
+  if (!isFinite(n) || n <= 0) return "";
+  var units = ["B", "KB", "MB", "GB"];
+  var i = 0;
+  while (n >= 1024 && i < units.length - 1) { n = n / 1024; i++; }
+  var fixed = (i === 0) ? String(Math.round(n)) : (n >= 10 ? n.toFixed(0) : n.toFixed(1));
+  return fixed + " " + units[i];
+}

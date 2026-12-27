@@ -126,6 +126,9 @@ Item {
   signal codeCandidatesError(string account, string messageId, string message, string requestId)
   signal messageBody(var payload)
   signal messageBodyError(var payload)
+  signal attachmentReady(var payload)
+  signal attachmentSaved(var payload)
+  signal attachmentError(var payload)
 
   function sendCommand(obj) {
     if (!helperProc.running) return false
@@ -146,6 +149,10 @@ Item {
   }
   function requestMessageBody(account, id, requestId) {
     return sendCommand({cmd: "get_message_body", account: account, id: id, requestId: requestId || ""})
+  }
+
+  function requestOpenAttachment(account, id, attachment, download, requestId, openExternal) {
+    return sendCommand({cmd: "open_attachment", account: account, id: id, attachment: attachment, download: !!download, requestId: requestId || "", openExternal: true})
   }
 
   function notifyActionText(action) {
@@ -277,6 +284,20 @@ Item {
     }
     if (obj.type === "message_body_error") {
       root.messageBodyError(obj)
+      return
+    }
+    if (obj.type === "attachment_ready") {
+      var apath = String(obj.path || "")
+      if (obj.openExternal !== false && apath !== "") Quickshell.execDetached(["xdg-open", apath])
+      root.attachmentReady(obj)
+      return
+    }
+    if (obj.type === "attachment_saved") {
+      root.attachmentSaved(obj)
+      return
+    }
+    if (obj.type === "attachment_error") {
+      root.attachmentError(obj)
       return
     }
     if (obj.type === "info" || obj.type === "error") {

@@ -36,6 +36,7 @@ Item {
   property string previewId: ""
   property bool previewLoading: false
   property string previewError: ""
+  property string attachmentStatus: ""
 
   onSelectedIndexChanged: root.refreshPreview()
   onMessagesChanged: root.refreshPreview()
@@ -162,6 +163,54 @@ Item {
     return msg ? Model.markdownSafe(msg.snippet || "") : strings.t("preview.none")
   }
 
+  function previewAttachments() {
+    var cached = previewCached()
+    if (cached && Array.isArray(cached.attachments)) return cached.attachments
+    return []
+  }
+
+  function previewImageAttachments() {
+    var items = previewAttachments()
+    var out = []
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && items[i].isImage) out.push(items[i])
+    }
+    return out
+  }
+
+  function previewFileAttachments() {
+    var items = previewAttachments()
+    var out = []
+    for (var i = 0; i < items.length; i++) {
+      if (!items[i]) continue
+      // show non-image attachments, and also images in the row as downloadable/openable blocks
+      out.push(items[i])
+    }
+    return out
+  }
+
+  function openAttachment(attachment, download) {
+    var msg = currentMessage()
+    if (!msg || !service || !attachment) return
+    root.attachmentStatus = download ? strings.t("status.downloadingAttachment") : strings.t("status.openingAttachment")
+    statusTimer.restart()
+    var req = String(Date.now()) + "-" + Math.random().toString(16).slice(2)
+    service.requestOpenAttachment(msg.account, msg.id, attachment, !!download, req, true)
+  }
+
+  function attachmentDisplayName(att) {
+    if (!att) return "attachment"
+    return String(att.filename || "attachment")
+  }
+
+  function attachmentMeta(att) {
+    if (!att) return ""
+    var parts = []
+    if (att.mimeType) parts.push(String(att.mimeType))
+    if (att.size) parts.push(Model.humanSize(att.size))
+    return parts.join(" • ")
+  }
+
   function scrollPreview(delta) {
     if (!previewFlick) return
     var maxY = Math.max(0, previewFlick.contentHeight - previewFlick.height)
@@ -186,7 +235,9 @@ Item {
     root.previewAccount = msg.account
     root.previewId = msg.id
     root.previewError = ""
-    if (root.previewBodies[key] !== undefined) {
+    var cached = root.previewBodies[key]
+    // Re-fetch if cache is missing or from an older version without attachments.
+    if (cached !== undefined && cached.attachments !== undefined) {
       root.previewLoading = false
       return
     }
@@ -350,7 +401,8 @@ Item {
         to: String(payload.to || ""),
         subject: String(payload.subject || ""),
         date: String(payload.date || ""),
-        bodyText: String(payload.bodyText || "")
+        bodyText: String(payload.bodyText || ""),
+        attachments: Array.isArray(payload.attachments) ? payload.attachments : []
       }
       var keys = Object.keys(next)
       if (keys.length > 60) delete next[keys[0]]
@@ -364,6 +416,23 @@ Item {
       if (payload.account !== root.previewAccount || payload.id !== root.previewId) return
       root.previewLoading = false
       root.previewError = payload.message && payload.message !== "" ? String(payload.message) : strings.t("preview.loadFailed")
+    }
+    function onAttachmentReady(payload) {
+      if (!payload) return
+      root.attachmentStatus = ""
+      root.statusLine = strings.t("status.attachmentOpened")
+      statusTimer.restart()
+    }
+    function onAttachmentSaved(payload) {
+      root.attachmentStatus = ""
+      var p = payload && payload.path ? String(payload.path) : ""
+      root.statusLine = p ? (strings.t("status.attachmentSaved") + " " + p) : strings.t("status.attachmentSaved")
+      statusTimer.restart()
+    }
+    function onAttachmentError(payload) {
+      root.attachmentStatus = ""
+      root.statusLine = payload && payload.message ? String(payload.message) : strings.t("status.attachmentFailed")
+      statusTimer.restart()
     }
   }
 
@@ -774,6 +843,98 @@ Item {
                         font.family: Style.font.menuFamily
                         font.pixelSize: root.previewFontSize
                       }
+
+                      // Attachments row. No in-panel preview; open/download via OS only.
+                      Column {
+                        width: parent.width
+                        spacing: Style.space(8)
+                        visible: root.previewFileAttachments().length > 0
+
+                        Text {
+                          textFormat: Text.PlainText
+                          text: strings.t("preview.attachments")
+                          color: Util.alpha(Commons.Color.menu.text, 0.72)
+                          font.family: Style.font.menuFamily
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                        }
+
+                        Flow {
+                          width: parent.width
+                          spacing: Style.space(8)
+
+                          Repeater {
+                            model: root.previewFileAttachments()
+                            delegate: Rectangle {
+                              required property var modelData
+                              readonly property var att: modelData
+                              width: Math.min(parent.width, Math.max(Style.space(220), attachLabel.implicitWidth + Style.space(180)))
+                              height: Math.max(Style.space(56), attachCol.implicitHeight + Style.space(14))
+                              radius: Math.max(4, Style.cornerRadius - 4)
+                              color: Util.alpha(Commons.Color.menu.text, 0.06)
+                              border.color: Util.alpha(Commons.Color.menu.text, 0.12)
+                              border.width: 1
+
+                              RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: Style.space(10)
+                                anchors.rightMargin: Style.space(8)
+                                spacing: Style.space(8)
+
+                                Column {
+                                  id: attachCol
+                                  Layout.fillWidth: true
+                                  spacing: 2
+                                  Text {
+                                    id: attachLabel
+                                    width: parent.width
+                                    textFormat: Text.PlainText
+                                    text: root.attachmentDisplayName(att)
+                                    color: Commons.Color.menu.text
+                                    font.family: Style.font.menuFamily
+                                    font.pixelSize: Style.font.caption
+                                    elide: Text.ElideMiddle
+                                    maximumLineCount: 1
+                                  }
+                                  Text {
+                                    width: parent.width
+                                    textFormat: Text.PlainText
+                                    text: root.attachmentMeta(att)
+                                    color: Util.alpha(Commons.Color.menu.text, 0.6)
+                                    font.family: Style.font.menuFamily
+                                    font.pixelSize: Style.font.captionSmall
+                                    elide: Text.ElideRight
+                                    maximumLineCount: 1
+                                  }
+                                }
+
+                                Button {
+                                  foreground: Commons.Color.menu.text
+                                  accent: Commons.Color.menu.selectedText
+                                  fontFamily: Style.font.menuFamily
+                                  fontSize: Style.font.captionSmall
+                                  horizontalPadding: Style.space(8)
+                                  verticalPadding: Style.space(4)
+                                  text: strings.t("preview.open")
+                                  onClicked: root.openAttachment(att, false)
+                                }
+
+                                Button {
+                                  foreground: Commons.Color.menu.text
+                                  accent: Commons.Color.menu.selectedText
+                                  fontFamily: Style.font.menuFamily
+                                  fontSize: Style.font.captionSmall
+                                  horizontalPadding: Style.space(8)
+                                  verticalPadding: Style.space(4)
+                                  text: strings.t("preview.download")
+                                  onClicked: root.openAttachment(att, true)
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+
                       Repeater {
                         id: previewParagraphs
                         model: Model.previewParagraphs(root.previewBodyText())

@@ -24,5 +24,17 @@
   "status.allAccounts": "All accounts",
   "codePicker.title": "Copy code",
   "status.loadingCode": "Reading message for code…",
-  "status.codeLoadFailed": "Could not read message."
+  "status.codeLoadFailed": "Could not read message.",
+  "preview.attachments": "Attachments",
+  "preview.download": "Download",
+  "preview.loadImage": "Click to load image",
+  "status.openingAttachment": "Opening attachment…",
+  "status.downloadingAttachment": "Downloading attachment…",
+  "status.attachmentOpened": "Attachment opened.",
+  "status.attachmentSaved": "Saved to",
+  "status.attachmentFailed": "Could not open attachment.",
+  "preview.open": "Open",
+  "preview.preview": "Preview",
+  "status.loadingPreview": "Loading preview…",
+  "status.previewReady": "Preview ready."
 }
