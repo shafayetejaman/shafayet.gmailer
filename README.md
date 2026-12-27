@@ -7,6 +7,9 @@
 - Unread inbox mail only: `in:inbox is:unread -category:promotions -category:social`
 - Multiple Gmail accounts
 - Polls every 10 seconds (open or closed), uses Gmail History API (`history.list`) and falls back to full resync when history expires
+- Shows up to 100 unread emails per account in the list/state (newest first). Stored ID history (`knownIds` and `notifiedIds`) and unread message state are capped at 100 entries per account. If an account has more than 100 unread, its count shows as `100+` and the `All` total stays consistent.
+- `A` / `o` mark-all-read actions still cover **all** matching unread mail across accounts (not just the 100 shown).
+- With >100 unread, older messages that slide into the capped list after you read one are not treated as new notifications; only messages newer than the last successful poll watermark notify.
 - Keyboard-driven panel (no bar widget/icon)
 - Gmail-style reading pane with auto-preview: switching emails immediately shows the subject, sender avatar/name/address, recipient, date, action buttons, and the full message body with Gmail-like paragraph spacing and clickable `http(s)` links (fetched asynchronously; untrusted HTML and remote image syntax are stripped, no HTML rendering or remote loading)
 - Preview does **not** mark mail read

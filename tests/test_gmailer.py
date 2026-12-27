@@ -393,10 +393,10 @@ class GmailerTests(unittest.TestCase):
         self.assertEqual(msgs3, [])
 
     def test_should_notify_new_mail_rules(self):
-        self.assertFalse(gmailer.should_notify_new_mail({"seeded": False, "knownIds": []}, "m1", initial_seed=True))
-        self.assertFalse(gmailer.should_notify_new_mail({"seeded": False, "knownIds": []}, "m1", initial_seed=False))
-        self.assertFalse(gmailer.should_notify_new_mail({"seeded": True, "knownIds": ["m1"]}, "m1", initial_seed=False))
-        self.assertTrue(gmailer.should_notify_new_mail({"seeded": True, "knownIds": ["m2"]}, "m1", initial_seed=False))
+        self.assertFalse(gmailer.should_notify_new_mail({"seeded": False, "knownIds": []}, {"id": "m1", "internalDate": "100"}, initial_seed=True))
+        self.assertFalse(gmailer.should_notify_new_mail({"seeded": False, "knownIds": []}, {"id": "m1", "internalDate": "100"}, initial_seed=False))
+        self.assertFalse(gmailer.should_notify_new_mail({"seeded": True, "knownIds": ["m1"]}, {"id": "m1", "internalDate": "100"}, initial_seed=False))
+        self.assertTrue(gmailer.should_notify_new_mail({"seeded": True, "knownIds": ["m2"]}, {"id": "m1", "internalDate": "100"}, initial_seed=False))
 
     def test_metadata_headers_encoded_as_repeated_params(self):
         # Gmail expects metadataHeaders=From&metadataHeaders=Subject..., not a
@@ -481,6 +481,233 @@ class GmailerTests(unittest.TestCase):
         payload = {"mimeType": "text/html", "body": {"data": html}}
         self.assertEqual(gmailer.extract_text_from_payload(payload, display=True), "Hi there\n\nSecond line")
         self.assertEqual(gmailer.extract_text_from_payload(payload), "Hi there\nSecond line")
+
+    def _make_many_unread(self, n=120):
+        # Newest first in list_ids; internalDate increases with index number.
+        msgs = {}
+        ids = []
+        for i in range(n, 0, -1):
+            mid = f"m{i}"
+            ids.append(mid)
+            msgs[mid] = {
+                "id": mid, "threadId": f"t{i}", "historyId": str(1000 + i), "internalDate": str(1000 + i),
+                "snippet": f"snippet {i}", "labelIds": ["INBOX", "UNREAD"],
+                "payload": {"headers": [
+                    {"name": "From", "value": f"Sender {i} <s{i}@example.com>"},
+                    {"name": "Subject", "value": f"Subject {i}"},
+                    {"name": "Date", "value": "Sat, 27 Dec 2026 10:00:00 +0000"},
+                ]},
+            }
+        return msgs, ids
+
+    def test_more_than_100_unread_capped_and_mark_all_read_covers_all(self):
+        fake = FakeApi()
+        fake.messages, fake.list_ids = self._make_many_unread(120)
+        fake.profile_history = "2000"
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        st = {"accounts": {"a@example.com": {"needs_initial_seed": True, "seeded": False, "historyId": "", "knownIds": []}}}
+        rt = gmailer.load_runtime_from_state(st, "a@example.com")
+        new_msgs = gmailer.full_sync_account(cfg, st, rt)
+        self.assertEqual(new_msgs, [])  # initial seed
+        self.assertEqual(len(rt.messages), 100)  # capped
+        self.assertEqual(rt.messages[0]["id"], "m120")
+        self.assertEqual(rt.messages[-1]["id"], "m21")
+
+        payload = gmailer.build_state_payload({"a@example.com": rt})
+        self.assertEqual(payload["totalUnread"], 100)
+        self.assertEqual(payload["totalUnreadText"], "100+")
+        self.assertTrue(payload["hasMoreUnread"])
+        acct_payload = payload["accounts"][0]
+        self.assertEqual(acct_payload["unreadCountText"], "100+")
+        self.assertTrue(acct_payload["hasMoreUnread"])
+
+        # mark-all-read must cover all matching unread (not just capped 100)
+        errors = gmailer.mark_all_read_all_accounts(cfg, {"a@example.com": rt})
+        self.assertEqual(errors, {})
+        self.assertTrue(fake.batch_modified)
+        all_ids = []
+        for b in fake.batch_modified:
+            self.assertEqual(b["removeLabelIds"], ["UNREAD"])
+            all_ids.extend(b["ids"])
+        self.assertEqual(len(all_ids), 120)
+        self.assertEqual(set(all_ids), {f"m{i}" for i in range(1, 121)})
+
+        # and the standalone notify-click path (limit=None) also covers all
+        fake.batch_modified.clear()
+        errors2 = gmailer.mark_all_read_for_all_accounts_standalone(cfg)
+        self.assertEqual(errors2, {})
+        all_ids2 = [i for b in fake.batch_modified for i in b["ids"]]
+        self.assertEqual(set(all_ids2), {f"m{i}" for i in range(1, 121)})
+
+    def test_over_100_mark_one_read_pulls_older_no_false_notification(self):
+        fake = FakeApi()
+        fake.messages, fake.list_ids = self._make_many_unread(120)  # m120 newest ... m1 oldest
+        fake.profile_history = "2000"
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        st = {"accounts": {"a@example.com": {"needs_initial_seed": True, "seeded": False, "historyId": "", "knownIds": []}}}
+        rt = gmailer.load_runtime_from_state(st, "a@example.com")
+        gmailer.full_sync_account(cfg, st, rt)
+        self.assertEqual(len(rt.messages), 100)
+        # watermark should be set to newest seen (m120)
+        self.assertEqual(st["accounts"]["a@example.com"].get("lastNotifiedInternalDate"), "1120")
+
+        # Simulate marking m120 read in Gmail: it disappears and m20 becomes the 100th item.
+        fake.list_ids = [f"m{i}" for i in range(119, 19, -1)]  # m119..m20
+        fake.profile_history = "2001"
+        rt.history_id = "2000"  # force history path to detect change
+        new_msgs = gmailer.history_sync_account(cfg, st, rt)
+
+        self.assertEqual(len(rt.messages), 100)
+        self.assertEqual(rt.messages[0]["id"], "m119")
+        self.assertEqual(rt.messages[-1]["id"], "m20")
+        # m20 was previously unseen/capped out but is older than watermark -> no notification
+        self.assertEqual([m["id"] for m in new_msgs], [])
+        # watermark must not move forward past previous max when no newer message exists
+        self.assertEqual(st["accounts"]["a@example.com"].get("lastNotifiedInternalDate"), "1120")
+
+    def test_over_100_real_new_email_notifies_and_restart_no_repeat(self):
+        fake = FakeApi()
+        fake.messages, fake.list_ids = self._make_many_unread(120)  # up to m120
+        fake.profile_history = "2000"
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        st = {"accounts": {"a@example.com": {"needs_initial_seed": True, "seeded": False, "historyId": "", "knownIds": []}}}
+        rt = gmailer.load_runtime_from_state(st, "a@example.com")
+        gmailer.full_sync_account(cfg, st, rt)
+
+        # A genuinely new email arrives (newer internalDate than watermark 1120)
+        fake.messages["m121"] = {
+            "id": "m121", "threadId": "t121", "historyId": "2002", "internalDate": "2005",
+            "snippet": "new", "labelIds": ["INBOX", "UNREAD"],
+            "payload": {"headers": [
+                {"name": "From", "value": "New <new@example.com>"},
+                {"name": "Subject", "value": "Really new"},
+                {"name": "Date", "value": "now"},
+            ]},
+        }
+        fake.list_ids = ["m121"] + [f"m{i}" for i in range(120, 21, -1)]  # newest + previous 99
+        fake.profile_history = "2002"
+        rt.history_id = "2000"
+        new_msgs = gmailer.history_sync_account(cfg, st, rt)
+        self.assertEqual([m["id"] for m in new_msgs], ["m121"])
+        self.assertEqual(st["accounts"]["a@example.com"]["lastNotifiedInternalDate"], "2005")
+
+        # Same state after restart must not repeat
+        rt2 = gmailer.load_runtime_from_state(st, "a@example.com")
+        rt2.history_id = st["accounts"]["a@example.com"]["historyId"]
+        fake.profile_history = "2002"
+        new_msgs2 = gmailer.full_sync_account(cfg, st, rt2)
+        self.assertEqual(new_msgs2, [])
+
+    def test_old_state_file_without_watermark_no_burst(self):
+        fake = FakeApi()
+        fake.messages, fake.list_ids = self._make_many_unread(120)
+        fake.profile_history = "2000"
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+
+        # Old state: seeded, known IDs present, but no lastNotifiedInternalDate.
+        known = [f"m{i}" for i in range(1, 121)]
+        st = {"accounts": {"a@example.com": {"seeded": True, "historyId": "1999", "knownIds": known, "notifiedIds": known[-500:]}}}
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        rt = gmailer.load_runtime_from_state(st, "a@example.com")
+        # Simulate first poll after upgrade: runtime has no messages loaded.
+        new_msgs = gmailer.full_sync_account(cfg, st, rt)
+        self.assertEqual(new_msgs, [])  # no burst
+        # watermark is recorded for future polls
+        self.assertEqual(st["accounts"]["a@example.com"].get("lastNotifiedInternalDate"), "1120")
+
+        # A real new mail after upgrade should notify
+        fake.messages["m121"] = {
+            "id": "m121", "threadId": "t121", "historyId": "2002", "internalDate": "2005",
+            "snippet": "new", "labelIds": ["INBOX", "UNREAD"],
+            "payload": {"headers": [
+                {"name": "From", "value": "New <new@example.com>"},
+                {"name": "Subject", "value": "Really new"},
+                {"name": "Date", "value": "now"},
+            ]},
+        }
+        fake.list_ids = ["m121"] + [f"m{i}" for i in range(120, 21, -1)]
+        fake.profile_history = "2002"
+        new_msgs2 = gmailer.full_sync_account(cfg, st, rt)
+        self.assertEqual([m["id"] for m in new_msgs2], ["m121"])
+
+    def test_failed_poll_does_not_advance_watermark(self):
+        fake = FakeApi()
+        fake.messages, fake.list_ids = self._make_many_unread(120)
+        fake.profile_history = "2000"
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        st = {"accounts": {"a@example.com": {"needs_initial_seed": True, "seeded": False, "historyId": "", "knownIds": []}}}
+        rt = gmailer.load_runtime_from_state(st, "a@example.com")
+        gmailer.full_sync_account(cfg, st, rt)
+        self.assertEqual(st["accounts"]["a@example.com"].get("lastNotifiedInternalDate"), "1120")
+
+        # A new message arrives, but the poll fails (network/API error).
+        fake.messages["m121"] = {
+            "id": "m121", "threadId": "t121", "historyId": "2002", "internalDate": "2005",
+            "snippet": "new", "labelIds": ["INBOX", "UNREAD"],
+            "payload": {"headers": [
+                {"name": "From", "value": "New <new@example.com>"},
+                {"name": "Subject", "value": "Really new"},
+                {"name": "Date", "value": "now"},
+            ]},
+        }
+        fake.list_ids = ["m121"] + [f"m{i}" for i in range(120, 21, -1)]
+        fake.profile_history = "2002"
+        rt.history_id = "2000"
+
+        def failing(method, path, cfg_, email_, params=None, data=None):
+            if method == "GET" and path == "/profile":
+                raise gmailer.NetworkError("down")
+            return fake.handler(method, path, cfg_, email_, params, data)
+
+        gmailer.gmail_get_valid = failing
+        # full_sync catches profile errors, so force a real failure on /messages.
+        def hard_fail(method, path, cfg_, email_, params=None, data=None):
+            if method == "GET" and path == "/messages":
+                raise gmailer.NetworkError("down")
+            return failing(method, path, cfg_, email_, params, data)
+
+        gmailer.gmail_get_valid = hard_fail
+        result = gmailer.sync_one_account(cfg, st, rt)
+        self.assertEqual(result, [])
+        self.assertEqual(st["accounts"]["a@example.com"].get("lastNotifiedInternalDate"), "1120")
+        self.assertEqual(rt.last_internal_date, "1120")
+
+    def test_id_history_capped_at_100(self):
+        st = {"accounts": {}}
+        for i in range(150):
+            gmailer.mark_notified(st, "a@example.com", f"n{i}")
+        self.assertEqual(len(st["accounts"]["a@example.com"]["notifiedIds"]), 100)
+        self.assertEqual(st["accounts"]["a@example.com"]["notifiedIds"][0], "n50")
+        self.assertEqual(st["accounts"]["a@example.com"]["notifiedIds"][-1], "n149")
+
+        rt = gmailer.AccountRuntime("a@example.com")
+        rt.known_ids = {f"k{i}" for i in range(150)}
+        gmailer.persist_account_runtime(st, rt)
+        known = st["accounts"]["a@example.com"]["knownIds"]
+        self.assertEqual(len(known), 100)
+        self.assertEqual(known, sorted(known))
+        self.assertTrue(set(known).issubset({f"k{i}" for i in range(150)}))
+        # deterministic across repeated persistence
+        gmailer.persist_account_runtime(st, rt)
+        self.assertEqual(st["accounts"]["a@example.com"]["knownIds"], known)
 
 
 if __name__ == "__main__":

@@ -56,7 +56,7 @@ GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
 QUERY = "in:inbox is:unread -category:promotions -category:social"
 POLL_INTERVAL = 10.0
 REQUEST_TIMEOUT = 20
-MAX_MESSAGES = 200  # cap per account for UI/state; mark-all-read still covers all matching unread
+MAX_MESSAGES = 100  # cap per account for UI/state/list; mark-all-read still covers all matching unread
 USER_AGENT = "omarchy-gmailer/1.0"
 
 
@@ -1116,13 +1116,17 @@ class AccountRuntime:
         self.unread_ids: set[str] = set()
         self.known_ids: set[str] = set()  # ids seen by this runtime (for notification suppression logic)
         self.seeded = False
+        self.last_internal_date: str = ""
 
     def to_public(self) -> dict[str, Any]:
+        count = len(self.messages)
         return {
             "email": self.email,
             "status": self.status,
             "error": self.error,
-            "unreadCount": len(self.messages),
+            "unreadCount": count,
+            "unreadCountText": f"{count}+" if count >= MAX_MESSAGES else str(count),
+            "hasMoreUnread": count >= MAX_MESSAGES,
             "messages": self.messages,
         }
 
@@ -1136,18 +1140,27 @@ def account_state(st: dict[str, Any], email: str) -> dict[str, Any]:
     acct.setdefault("historyId", "")
     acct.setdefault("knownIds", [])
     acct.setdefault("seeded", False)
+    # lastNotifiedInternalDate is only set/advanced on successful polls.
+    # Old state files may not have it; treat as unknown (do not synthesize a burst).
+    if "lastNotifiedInternalDate" in acct and not isinstance(acct.get("lastNotifiedInternalDate"), str):
+        acct["lastNotifiedInternalDate"] = str(acct.get("lastNotifiedInternalDate") or "")
     return acct
 
 
 def persist_account_runtime(st: dict[str, Any], rt: AccountRuntime) -> None:
     acct = account_state(st, rt.email)
     acct["historyId"] = rt.history_id
-    # Keep bounded known ids.
-    known = list(rt.known_ids)
-    if len(known) > 2000:
-        known = known[-2000:]
+    # Keep stored ID history bounded to the same 100-entry window as the list.
+    # Sort for deterministic trimming (known_ids is a set, not time-ordered).
+    known = sorted(rt.known_ids)
+    if len(known) > MAX_MESSAGES:
+        known = known[-MAX_MESSAGES:]
     acct["knownIds"] = known
     acct["seeded"] = rt.seeded
+    # Only advance the notification watermark after a successful poll/sync.
+    # Failed polls set status error/backoff and return without persisting.
+    if rt.last_internal_date and rt.status not in ("backoff", "error", "auth_error"):
+        acct["lastNotifiedInternalDate"] = rt.last_internal_date
     acct["lastStatus"] = rt.status
     if rt.error:
         acct["lastError"] = rt.error
@@ -1163,22 +1176,64 @@ def load_runtime_from_state(st: dict[str, Any], email: str) -> AccountRuntime:
     if isinstance(known, list):
         rt.known_ids = {x for x in known if isinstance(x, str)}
     rt.seeded = bool(acct.get("seeded"))
+    v = acct.get("lastNotifiedInternalDate")
+    rt.last_internal_date = str(v) if isinstance(v, str) and v else ""
     return rt
 
 
-def should_notify_new_mail(acct_state: dict[str, Any], msg_id: str, *, initial_seed: bool) -> bool:
-    # No notifications for backlog on first run or after adding an account, and no repeats after restart.
+def _internal_date_int(value: Any) -> int:
+    try:
+        return int(str(value))
+    except Exception:
+        return 0
+
+
+def newest_internal_date(messages: list[dict[str, Any]]) -> str:
+    newest = 0
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        newest = max(newest, _internal_date_int(m.get("internalDate")))
+    return str(newest) if newest > 0 else ""
+
+
+def _advance_last_internal_date(rt: AccountRuntime, messages: list[dict[str, Any]]) -> None:
+    newest = newest_internal_date(messages)
+    if newest and _internal_date_int(newest) > _internal_date_int(rt.last_internal_date):
+        rt.last_internal_date = newest
+
+
+def should_notify_new_mail(acct_state: dict[str, Any], msg: dict[str, Any], *, initial_seed: bool) -> bool:
+    """Decide whether a newly discovered unread message is genuinely new.
+
+    Rules:
+    - never notify for initial seed/backlog or already-known IDs
+    - when a watermark exists, notify only for messages newer than the newest
+      internalDate seen on the previous successful poll (prevents false
+      notifications when a capped list shifts)
+    - keep ID checks as an extra guard
+    """
     if initial_seed:
+        return False
+    msg_id = msg.get("id", "") if isinstance(msg, dict) else ""
+    if not isinstance(msg_id, str) or not msg_id:
         return False
     known = acct_state.get("knownIds") or []
     if isinstance(known, list) and msg_id in known:
         return False
-    if acct_state.get("notifiedIds") and isinstance(acct_state.get("notifiedIds"), list):
-        if msg_id in acct_state["notifiedIds"]:
-            return False
-    # If never seeded before, suppress.
+    notified = acct_state.get("notifiedIds")
+    if isinstance(notified, list) and msg_id in notified:
+        return False
     if not acct_state.get("seeded"):
         return False
+
+    watermark = acct_state.get("lastNotifiedInternalDate")
+    if isinstance(watermark, str) and watermark:
+        msg_internal = _internal_date_int((msg or {}).get("internalDate"))
+        wm = _internal_date_int(watermark)
+        # If watermark is known, only notify when we can prove this message is newer.
+        if wm > 0 and (msg_internal <= 0 or msg_internal <= wm):
+            return False
     return True
 
 
@@ -1189,8 +1244,8 @@ def mark_notified(st: dict[str, Any], email: str, msg_id: str) -> None:
         n = []
     if msg_id not in n:
         n.append(msg_id)
-    if len(n) > 2000:
-        n = n[-2000:]
+    if len(n) > MAX_MESSAGES:
+        n = n[-MAX_MESSAGES:]
     acct["notifiedIds"] = n
 
 
@@ -1240,18 +1295,30 @@ def full_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntim
     if initial_seed:
         acct["needs_initial_seed"] = False
         rt.seeded = True
+        _advance_last_internal_date(rt, messages)
         # also mark as known to avoid repeats across restart edge cases
         for mid in rt.unread_ids:
             mark_notified(st, rt.email, mid)
         persist_account_runtime(st, rt)
         return []
 
+    missing_watermark = not (isinstance(acct.get("lastNotifiedInternalDate"), str) and acct.get("lastNotifiedInternalDate"))
+
     rt.seeded = True
     eligible = []
-    for m in new_msgs:
-        mid = m.get("id", "")
-        if isinstance(mid, str) and mid and should_notify_new_mail(acct, mid, initial_seed=False):
-            eligible.append(m)
+    if not missing_watermark:
+        for m in new_msgs:
+            if should_notify_new_mail(acct, m, initial_seed=False):
+                eligible.append(m)
+    else:
+        # Migration for old state files: do not emit a burst. Record watermark below.
+        # Mark these IDs as notified/known-suppressed so they are never reconsidered.
+        for m in new_msgs:
+            mid = m.get("id", "")
+            if isinstance(mid, str) and mid:
+                mark_notified(st, rt.email, mid)
+
+    _advance_last_internal_date(rt, messages)
     persist_account_runtime(st, rt)
     return eligible
 
@@ -1293,6 +1360,9 @@ def history_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRun
         # First run/add should never notify backlog; but if we somehow weren't seeded, seed now via full sync result.
         if bool(acct.get("needs_initial_seed")) or not bool(acct.get("seeded")):
             return full_sync_account(cfg, st, rt)
+        # Migration path for old state files: keep watermark in sync even on no-op polls.
+        if not (isinstance(acct.get("lastNotifiedInternalDate"), str) and acct.get("lastNotifiedInternalDate")):
+            _advance_last_internal_date(rt, rt.messages)
         persist_account_runtime(st, rt)
         return []
 
@@ -1330,17 +1400,27 @@ def history_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRun
     if initial_seed:
         acct["needs_initial_seed"] = False
         rt.seeded = True
+        _advance_last_internal_date(rt, messages)
         for mid in rt.unread_ids:
             mark_notified(st, rt.email, mid)
         persist_account_runtime(st, rt)
         return []
 
+    missing_watermark = not (isinstance(acct.get("lastNotifiedInternalDate"), str) and acct.get("lastNotifiedInternalDate"))
+
     rt.seeded = True
     eligible = []
-    for m in new_msgs:
-        mid = m.get("id", "")
-        if isinstance(mid, str) and mid and should_notify_new_mail(acct, mid, initial_seed=False):
-            eligible.append(m)
+    if not missing_watermark:
+        for m in new_msgs:
+            if should_notify_new_mail(acct, m, initial_seed=False):
+                eligible.append(m)
+    else:
+        for m in new_msgs:
+            mid = m.get("id", "")
+            if isinstance(mid, str) and mid:
+                mark_notified(st, rt.email, mid)
+
+    _advance_last_internal_date(rt, messages)
     persist_account_runtime(st, rt)
     return eligible
 
@@ -1445,8 +1525,20 @@ def sync_one_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntime
 
 def build_state_payload(runtimes: dict[str, AccountRuntime]) -> dict[str, Any]:
     accounts = [runtimes[k].to_public() for k in sorted(runtimes.keys())]
-    total = sum(len(runtimes[k].messages) for k in runtimes)
-    return {"type": "state", "accounts": accounts, "totalUnread": total}
+    total = 0
+    any_more = False
+    for k in runtimes:
+        count = len(runtimes[k].messages)
+        total += count
+        if count >= MAX_MESSAGES:
+            any_more = True
+    return {
+        "type": "state",
+        "accounts": accounts,
+        "totalUnread": total,
+        "totalUnreadText": f"{total}+" if any_more else str(total),
+        "hasMoreUnread": any_more,
+    }
 
 
 def configured_account_emails(cfg: dict[str, Any]) -> list[str]:
@@ -1522,14 +1614,21 @@ def daemon_loop() -> int:
                     m_out = dict(m)
                     m_out["clickAction"] = click_action
                     mark_notified(st, email, mid)
+                    # Keep notifiedIds persisted, but never advance the watermark here.
                     persist_account_runtime(st, rt)
                     emit({"type": "new_mail", "account": email, "message": m_out})
+            # Persist runtime state (including lastNotifiedInternalDate) after each
+            # successful sync. Failed polls set error/backoff and never advance it.
+            if rt.status == "ok":
+                acct_before = dict(account_state(st, email))
+                persist_account_runtime(st, rt)
+                acct_after = account_state(st, email)
+                if any(acct_before.get(k) != acct_after.get(k) for k in
+                       ("historyId", "knownIds", "seeded", "lastNotifiedInternalDate", "lastStatus", "lastError")):
+                    changed_any = True
         if changed_any:
             save_state(st)
             emit(build_state_payload(runtimes))
-        else:
-            # still save state occasionally? no.
-            pass
 
     # Initial poll immediately (seed happens here, no notifications for backlog/add due to state flags).
     do_poll(force=True)
