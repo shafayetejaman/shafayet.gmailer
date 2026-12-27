@@ -238,7 +238,7 @@ Item {
 
     Rectangle {
       anchors.fill: parent
-      color: Qt.rgba(0, 0, 0, 0.35)
+      color: Commons.Color.menu.scrim
       MouseArea { anchors.fill: parent; onClicked: root.close() }
 
       BorderSurface {

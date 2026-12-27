@@ -30,9 +30,10 @@ Plugin folder (`~/.config/omarchy/plugins/shafayet.gmailer/`):
 
 Runtime state (outside plugin folder, never committed):
 
-- `~/.config/gmailer/` (directory `0700`)
+- `~/.ssh/omarchy/gmailer/` (directory `0700`, sensitive)
   - `config.json` (`0600`, OAuth client config + account list)
   - `tokens/<email>.json` (`0600`, OAuth tokens)
+- `~/.local/state/omarchy/gmailer/` (directory `0700`, non-sensitive local state/settings)
   - `state.json` (`0600`, history IDs / seen IDs / notification suppression state)
   - `plugin-settings.json` (`0600`, small UI settings like sound/voice)
 
@@ -90,7 +91,7 @@ Each user creates their own Google OAuth Desktop app (no client secret/ID is shi
 
 ## Configure auth in Gmailer
 
-Save your Desktop OAuth client credentials locally (stored in `~/.config/gmailer/config.json`, mode `0600`):
+Save your Desktop OAuth client credentials locally (stored in `~/.ssh/omarchy/gmailer/config.json`, mode `0600`):
 
 ```bash
 python3 ~/.config/omarchy/plugins/shafayet.gmailer/gmailer.py auth setup
@@ -157,7 +158,7 @@ Notes:
 - No repeat notifications for already-seen messages after restart.
 - Voice is **off by default** and announces sender only (never subject/body/codes).
 
-Settings are stored in `~/.config/gmailer/plugin-settings.json` (mode `0600`). You can edit it manually while the plugin is not running, e.g.:
+Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mode `0600`). You can edit it manually while the plugin is not running, e.g.:
 
 ```json
 {
@@ -169,7 +170,8 @@ Settings are stored in `~/.config/gmailer/plugin-settings.json` (mode `0600`). Y
 
 ## Privacy / safety
 
-- OAuth client credentials and tokens are stored only in `~/.config/gmailer/` (not in the plugin folder/repo).
+- OAuth client credentials and tokens are stored only in `~/.ssh/omarchy/gmailer/` (not in the plugin folder/repo).
+- Non-sensitive local state/UI settings are stored in `~/.local/state/omarchy/gmailer/`.
 - The helper never logs tokens, message bodies, or verification codes.
 - Email content is treated as untrusted:
   - QML renders message text with `textFormat: Text.PlainText`

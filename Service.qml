@@ -21,7 +21,7 @@ Item {
 
   readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace("file://", "")
   readonly property string helperPath: pluginDir + "/gmailer.py"
-  readonly property string settingsDir: (Quickshell.env("HOME") || "") + "/.config/gmailer"
+  readonly property string settingsDir: (Quickshell.env("HOME") || "") + "/.local/state/omarchy/gmailer"
   readonly property string settingsPath: settingsDir + "/plugin-settings.json"
 
   property bool _settingsLoaded: false
@@ -229,7 +229,7 @@ Item {
     id: settingsWriter
     property string payload: "{}"
     stdinEnabled: true
-    command: ["python3", "-c", "import os,sys,json; d=os.path.expanduser('~/.config/gmailer'); os.makedirs(d,mode=0o700,exist_ok=True)\n"+
+    command: ["python3", "-c", "import os,sys,json; d=os.path.expanduser('~/.local/state/omarchy/gmailer'); os.makedirs(d,mode=0o700,exist_ok=True)\n"+
       "p=os.path.join(d,'plugin-settings.json'); tmp=p+'.tmp'\n"+
       "data=sys.stdin.read()\n"+
       "fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)\n"+

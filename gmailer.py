@@ -44,10 +44,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
-APP_DIR = Path(os.path.expanduser("~/.config/gmailer"))
-CONFIG_PATH = APP_DIR / "config.json"
-STATE_PATH = APP_DIR / "state.json"
-TOKENS_DIR = APP_DIR / "tokens"
+SENSITIVE_DIR = Path(os.path.expanduser("~/.ssh/omarchy/gmailer"))
+STATE_DIR = Path(os.path.expanduser("~/.local/state/omarchy/gmailer"))
+CONFIG_PATH = SENSITIVE_DIR / "config.json"
+TOKENS_DIR = SENSITIVE_DIR / "tokens"
+STATE_PATH = STATE_DIR / "state.json"
 SCOPE = "https://www.googleapis.com/auth/gmail.modify"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -69,17 +70,18 @@ def emit(obj: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def _ensure_dir(path: Path) -> None:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
 def ensure_app_dir() -> None:
-    APP_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        os.chmod(APP_DIR, 0o700)
-    except OSError:
-        pass
-    TOKENS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        os.chmod(TOKENS_DIR, 0o700)
-    except OSError:
-        pass
+    _ensure_dir(SENSITIVE_DIR)
+    _ensure_dir(TOKENS_DIR)
+    _ensure_dir(STATE_DIR)
 
 
 def _safe_write_json(path: Path, data: Any) -> None:
