@@ -322,7 +322,7 @@ def _header_map(payload: dict[str, Any]) -> dict[str, str]:
     headers: dict[str, str] = {}
     for h in (payload.get("headers") or []):
         name = (h.get("name") or "").lower()
-        if name in ("from", "subject", "date"):
+        if name in ("from", "to", "subject", "date"):
             headers[name] = h.get("value") or ""
     return headers
 
@@ -363,10 +363,12 @@ def decode_base64url(data: str) -> str:
         return ""
 
 
-def _strip_html_to_text(html: str) -> str:
+def _strip_html_to_text(html: str, *, preserve_paragraphs: bool = False) -> str:
     """Convert HTML to plain text without rendering or loading remote content.
 
-    This is a best-effort extractor for verification-code discovery only.
+    With preserve_paragraphs, block elements become blank-line-separated
+    paragraphs (matching Gmail's visual spacing) for the preview. Otherwise the
+    text is compacted for verification-code discovery.
     """
     if not html:
         return ""
@@ -377,8 +379,9 @@ def _strip_html_to_text(html: str) -> str:
     s = re.sub(r"(?is)<(script|style|noscript|head)\b[^>]*>.*?</\1>", " ", s)
     # Line breaks for common block/line tags.
     s = re.sub(r"(?i)<br\s*/?>", "\n", s)
-    s = re.sub(r"(?i)</(p|div|li|tr|td|th|h[1-6]|table|section|article|header|footer|pre|blockquote)>", "\n", s)
-    s = re.sub(r"(?i)<(p|div|li|tr|td|th|h[1-6]|table|section|article|header|footer|pre|blockquote)\b[^>]*>", "\n", s)
+    block_gap = "\n\n" if preserve_paragraphs else "\n"
+    s = re.sub(r"(?i)</(p|div|li|tr|td|th|h[1-6]|table|section|article|header|footer|pre|blockquote)>", block_gap, s)
+    s = re.sub(r"(?i)<(p|div|li|tr|td|th|h[1-6]|table|section|article|header|footer|pre|blockquote)\b[^>]*>", block_gap, s)
     # Drop all remaining tags.
     s = re.sub(r"(?s)<[^>]+>", " ", s)
     # Decode a small set of common entities.
@@ -403,18 +406,22 @@ def _strip_html_to_text(html: str) -> str:
             pass
         return " "
     s = re.sub(r"&#(x)?([0-9a-fA-F]+);", _num_ent, s)
-    # Collapse whitespace.
+    # Collapse whitespace while keeping the requested paragraph separation.
     s = s.replace("\r", "\n")
     s = re.sub(r"[ \t\f\v]+", " ", s)
-    s = re.sub(r"\n\s*\n+", "\n", s)
+    s = "\n".join(line.strip() for line in s.split("\n"))
+    s = re.sub(r"\n{3,}", "\n\n" if preserve_paragraphs else "\n", s)
+    if not preserve_paragraphs:
+        s = re.sub(r"\n\s*\n+", "\n", s)
     return s.strip()
 
 
-def extract_text_from_payload(payload: dict[str, Any]) -> str:
+def extract_text_from_payload(payload: dict[str, Any], *, display: bool = False) -> str:
     """Extract plain text from a Gmail message payload.
 
-    Prefers text/plain parts; also extracts text/html as fallback/additional text.
-    Never renders HTML or loads remote content.
+    For code detection both text/plain and text/html are combined. For display,
+    prefer the text/plain part and fall back to stripped text/html, so the same
+    message isn't shown twice. Never renders HTML or loads remote content.
     """
     if not isinstance(payload, dict):
         return ""
@@ -430,9 +437,9 @@ def extract_text_from_payload(payload: dict[str, Any]) -> str:
         data = body.get("data")
         if isinstance(data, str) and data:
             if mime == "text/plain":
-                plain_parts.append(decode_base64url(data))
+                plain_parts.append(decode_base64url(data).replace("\r\n", "\n").replace("\r", "\n"))
             elif mime == "text/html":
-                html_parts.append(_strip_html_to_text(decode_base64url(data)))
+                html_parts.append(_strip_html_to_text(decode_base64url(data), preserve_paragraphs=display))
         for child in part.get("parts") or []:
             if isinstance(child, dict):
                 walk(child)
@@ -440,6 +447,8 @@ def extract_text_from_payload(payload: dict[str, Any]) -> str:
     walk(payload)
     plain_text = "\n".join(p for p in plain_parts if p.strip())
     html_text = "\n".join(h for h in html_parts if h.strip())
+    if display:
+        return plain_text or html_text
     # Include both: some messages put the code only in the HTML alternative.
     if plain_text and html_text:
         return plain_text + "\n" + html_text
@@ -454,13 +463,13 @@ def extract_text_from_payload(payload: dict[str, Any]) -> str:
         text = decode_base64url(data)
         # If it looks like HTML, strip it.
         if "<" in text and ">" in text:
-            return _strip_html_to_text(text)
+            return _strip_html_to_text(text, preserve_paragraphs=display)
         return text
     return ""
 
 
 def get_message_full(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, Any] | None:
-    """Fetch a full message (for code extraction). Returns headers + extracted plain text."""
+    """Fetch a full message. Returns headers, combined text (codes) and display text (preview)."""
     try:
         resp = gmail_get_valid("GET", f"/messages/{urllib.parse.quote(msg_id, safe='')}", cfg, email,
                                params={"format": "full",
@@ -471,15 +480,16 @@ def get_message_full(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, 
         raise
     payload = resp.get("payload") or {}
     headers = _header_map(payload)
-    body_text = extract_text_from_payload(payload)
     return {
         "id": resp.get("id", msg_id),
         "threadId": resp.get("threadId", ""),
         "from": headers.get("from", ""),
+        "to": headers.get("to", ""),
         "subject": headers.get("subject", ""),
         "date": headers.get("date", ""),
         "snippet": resp.get("snippet", "") or "",
-        "bodyText": body_text,
+        "bodyText": extract_text_from_payload(payload),
+        "displayText": extract_text_from_payload(payload, display=True),
     }
 
 
@@ -1037,7 +1047,22 @@ def full_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntim
     """Full resync. Returns list of newly discovered message dicts eligible for notification evaluation."""
     ids = list_message_ids(cfg, rt.email)
     old_ids = set(rt.unread_ids)
-    messages = fetch_messages(cfg, rt.email, ids)
+    # Reuse metadata for messages we already have; only fetch unknown IDs.
+    existing = {m.get("id"): m for m in rt.messages if isinstance(m.get("id"), str)}
+    messages: list[dict[str, Any]] = []
+    for mid in ids:
+        if mid in existing:
+            messages.append(existing[mid])
+        else:
+            msg = get_message_metadata(cfg, rt.email, mid)
+            if msg:
+                messages.append(msg)
+    def key(m: dict[str, Any]) -> int:
+        try:
+            return int(m.get("internalDate") or "0")
+        except Exception:
+            return 0
+    messages.sort(key=key, reverse=True)
     rt.messages = messages
     rt.unread_ids = {m.get("id", "") for m in messages if m.get("id")}
     try:
@@ -1234,7 +1259,9 @@ def sync_one_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntime
     if rt.backoff_until and now < rt.backoff_until:
         return []
     try:
-        new_msgs = history_sync_account(cfg, st, rt)
+        # Always reconcile the unread ID list (source of truth) so messages
+        # marked unread/read in Gmail show up/disappear within the next poll.
+        new_msgs = full_sync_account(cfg, st, rt)
         rt.status = "ok"
         rt.error = ""
         rt.backoff_until = 0
@@ -1290,6 +1317,9 @@ def daemon_loop() -> int:
     runtimes: dict[str, AccountRuntime] = {}
     for email in configured_account_emails(cfg):
         runtimes[email] = load_runtime_from_state(st, email)
+
+    # In-memory only: fetched preview bodies, never written to state or logged.
+    body_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
     emit({"type": "ready", "accounts": list(runtimes.keys())})
     emit(build_state_payload(runtimes))
@@ -1456,6 +1486,51 @@ def daemon_loop() -> int:
                                 emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Unexpected error"})
                         else:
                             emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "unknown account or message"})
+                    elif action == "get_message_body":
+                        # Fetch (and cache) full message text for the Gmail-style preview.
+                        # Reading never changes labels/read state.
+                        email = cmd.get("account")
+                        msg_id = cmd.get("id")
+                        request_id = cmd.get("requestId")
+                        if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
+                            cache_key = (email, msg_id)
+                            msg = body_cache.get(cache_key)
+                            if msg is None:
+                                try:
+                                    msg = get_message_full(cfg, email, msg_id)
+                                except ApiError as e:
+                                    emit({"type": "message_body_error", "account": email, "id": msg_id,
+                                          "requestId": request_id, "message": format_api_error(e)})
+                                    continue
+                                except NetworkError:
+                                    emit({"type": "message_body_error", "account": email, "id": msg_id,
+                                          "requestId": request_id, "message": "Network error"})
+                                    continue
+                                except Exception:
+                                    emit({"type": "message_body_error", "account": email, "id": msg_id,
+                                          "requestId": request_id, "message": "Unexpected error"})
+                                    continue
+                                if msg is None:
+                                    emit({"type": "message_body_error", "account": email, "id": msg_id,
+                                          "requestId": request_id, "message": "Message not found"})
+                                    continue
+                                if len(body_cache) >= 60:
+                                    body_cache.pop(next(iter(body_cache)))
+                                body_cache[cache_key] = msg
+                            emit({
+                                "type": "message_body",
+                                "account": email,
+                                "id": msg_id,
+                                "requestId": request_id,
+                                "from": msg.get("from", ""),
+                                "to": msg.get("to", ""),
+                                "subject": msg.get("subject", ""),
+                                "date": msg.get("date", ""),
+                                "bodyText": msg.get("displayText", "") or msg.get("bodyText", "") or msg.get("snippet", ""),
+                            })
+                        else:
+                            emit({"type": "message_body_error", "account": email, "id": msg_id,
+                                  "requestId": request_id, "message": "unknown account or message"})
                     else:
                         emit({"type": "error", "message": "unknown command"})
         else:

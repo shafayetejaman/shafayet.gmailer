@@ -8,6 +8,7 @@
 - Multiple Gmail accounts
 - Polls every 10 seconds (open or closed), uses Gmail History API (`history.list`) and falls back to full resync when history expires
 - Keyboard-driven panel (no bar widget/icon)
+- Gmail-style reading pane with auto-preview: switching emails immediately shows the subject, sender avatar/name/address, recipient, date, action buttons, and the full message body with Gmail-like paragraph spacing and clickable `http(s)` links (fetched asynchronously; untrusted HTML and remote image syntax are stripped, no HTML rendering or remote loading)
 - Preview does **not** mark mail read
 - `o` opens the selected message in Gmail (correct account) and then marks **all matching unread mail in all accounts** as read
 - `m` marks only the selected message as read
@@ -143,18 +144,19 @@ Keys:
 
 | Key | Action |
 |---|---|
-| `j` / `k` | next / previous email |
+| `j` / `k` | next / previous email (auto-previews) |
+| `Shift+J` / `Shift+K` | scroll the preview body down / up (links use `http://` or `https://` only) |
 | `gg` / `G` | first / last |
 | `h` / `l` | previous / next account (switches to selected-account view) |
-| `Enter` | preview selected email |
 | `o` | open selected email in Gmail (correct account), then mark **all** matching unread as read (all accounts) |
 | `m` | mark selected email as read |
-| `A` | mark all matching unread as read (all accounts) |
+| `A` | mark all matching unread as read (all accounts); also available via the "Mark all read (A)" button at the top right |
 | `y` | copy verification code (digits only) |
-| `Esc` | leave preview, then close |
+| `Esc` | close |
 
 Notes:
-- **Preview never marks mail read.**
+- Account tabs (`All` plus one per account) are centered in the title bar; clicking a tab shows that account separately.
+- **Preview updates automatically on selection change; no `Enter` needed, and it never marks mail read.**
 - “Mark all read” applies to the same unread query used by the panel (`in:inbox is:unread -category:promotions -category:social`), across all configured accounts, including unread mail beyond the currently visible list.
 - If multiple code candidates are found, Gmailer asks you to choose.
 - If no code is found, Gmailer shows a status message.
@@ -169,15 +171,18 @@ Notes:
 - No repeat notifications for already-seen messages after restart.
 - Voice is **off by default** and announces sender only (never subject/body/codes).
 
-Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mode `0600`). You can edit it manually while the plugin is not running, e.g.:
+Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mode `0600`). You can edit it manually (changes are picked up live), e.g.:
 
 ```json
 {
   "soundEnabled": true,
   "voiceEnabled": false,
-  "selectedAccount": "you@gmail.com"
+  "selectedAccount": "you@gmail.com",
+  "previewFontSize": 15
 }
 ```
+
+`previewFontSize` sets the preview body font size in pixels (default `15`, clamped to `10`–`30`).
 
 ## Privacy / safety
 
@@ -185,8 +190,8 @@ Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mo
 - Non-sensitive local state/UI settings are stored in `~/.local/state/omarchy/gmailer/`.
 - The helper never logs tokens, message bodies, or verification codes.
 - Email content is treated as untrusted:
-  - QML renders message text with `textFormat: Text.PlainText`
-  - no HTML rendering, no remote image loading
+  - QML renders labels with `textFormat: Text.PlainText`; the preview body is HTML-escaped and split into paragraphs before rendering as rich text, with only `http(s)` links made clickable
+  - no HTML from email is rendered, no remote image loading
   - notification text is neutralized (markup-shaped content stripped) before sending
   - detected codes are never shown in the notification (the snippet is omitted and code-like digits in the subject are redacted when a code was detected)
 - No email data is passed through a shell command. External commands use argument arrays (`wl-copy`, `xdg-open`, `spd-say`, `canberra-gtk-play`, `omarchy-notification-send`, `python3 … notify-click`).

@@ -18,6 +18,8 @@ Item {
   property string selectedAccount: ""
   property bool soundEnabled: true
   property bool voiceEnabled: false
+  readonly property int defaultPreviewFontSize: 15
+  property int previewFontSize: root.defaultPreviewFontSize
 
   readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace("file://", "")
   readonly property string helperPath: pluginDir + "/gmailer.py"
@@ -112,12 +114,18 @@ Item {
     if (typeof obj.soundEnabled === "boolean") root.soundEnabled = obj.soundEnabled
     if (typeof obj.voiceEnabled === "boolean") root.voiceEnabled = obj.voiceEnabled
     if (typeof obj.selectedAccount === "string") root.selectedAccount = obj.selectedAccount
+    var fontSize = Number(obj.previewFontSize)
+    root.previewFontSize = isFinite(fontSize) && fontSize > 0
+      ? Math.max(10, Math.min(30, Math.round(fontSize)))
+      : root.defaultPreviewFontSize
     _settingsLoaded = true
     ensureSelectedAccount()
   }
 
   signal codeCandidates(string account, string messageId, var candidates, string requestId)
   signal codeCandidatesError(string account, string messageId, string message, string requestId)
+  signal messageBody(var payload)
+  signal messageBodyError(var payload)
 
   function sendCommand(obj) {
     if (!helperProc.running) return false
@@ -135,6 +143,9 @@ Item {
   function openAndMarkAllRead(account, id) { sendCommand({cmd: "open_mark_all_read", account: account, id: id}) }
   function requestCodeCandidates(account, id, requestId) {
     return sendCommand({cmd: "get_code_candidates", account: account, id: id, requestId: requestId || ""})
+  }
+  function requestMessageBody(account, id, requestId) {
+    return sendCommand({cmd: "get_message_body", account: account, id: id, requestId: requestId || ""})
   }
 
   function notifyActionText(action) {
@@ -260,6 +271,14 @@ Item {
       root.codeCandidatesError(String(obj.account || ""), String(obj.id || ""), String(obj.message || "Could not read message"), String(obj.requestId || ""))
       return
     }
+    if (obj.type === "message_body") {
+      root.messageBody(obj)
+      return
+    }
+    if (obj.type === "message_body_error") {
+      root.messageBodyError(obj)
+      return
+    }
     if (obj.type === "info" || obj.type === "error") {
       root.statusMessage = String(obj.message || "")
       statusClear.restart()
@@ -278,6 +297,8 @@ Item {
   // Read settings (plain file). No email secrets here.
   FileView {
     id: settingsReader
+    path: root.settingsPath
+    watchChanges: true
     printErrors: false
     onLoaded: {
       var obj = ({})
@@ -285,6 +306,16 @@ Item {
       root.applySettings(obj)
     }
     onLoadFailed: root.applySettings({})
+    onFileChanged: reload()
+  }
+
+  // FileView cannot watch a file that doesn't exist yet, so watch the
+  // directory to pick up plugin-settings.json created after startup.
+  FileView {
+    path: root.settingsDir
+    watchChanges: true
+    printErrors: false
+    onFileChanged: settingsReader.reload()
   }
 
   // Persist settings safely (0600) without passing data through a shell.
@@ -300,7 +331,7 @@ Item {
       "os.replace(tmp,p)\n"+
       "os.chmod(p,0o600)\n"]
     function writeSettings() {
-      payload = JSON.stringify({ soundEnabled: root.soundEnabled, voiceEnabled: root.voiceEnabled, selectedAccount: root.selectedAccount }) + "\n"
+      payload = JSON.stringify({ soundEnabled: root.soundEnabled, voiceEnabled: root.voiceEnabled, selectedAccount: root.selectedAccount, previewFontSize: root.previewFontSize }) + "\n"
       running = true
     }
     onStarted: {

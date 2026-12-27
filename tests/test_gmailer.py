@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import tempfile
@@ -437,6 +438,49 @@ class GmailerTests(unittest.TestCase):
         self.assertEqual(msg["from"], "shafaitzaman <s@example.com>")
         self.assertEqual(msg["subject"], "Hi")
         self.assertEqual(msg["date"], "Sat, 27 Dec 2026 10:00:00 +0000")
+
+    def test_full_message_display_text_prefers_plain_part(self):
+        # Preview shows plain text once (not plain + HTML alternative twice),
+        # while code detection still scans both alternatives.
+        plain = base64.urlsafe_b64encode(b"Hello from plain text").decode().rstrip("=")
+        html = base64.urlsafe_b64encode(b"<p>Hello from HTML</p>").decode().rstrip("=")
+        fake = FakeApi()
+        fake.messages["m1"]["payload"] = {
+            "headers": [
+                {"name": "From", "value": "Friend <f@example.com>"},
+                {"name": "To", "value": "me@example.com"},
+                {"name": "Subject", "value": "Hello"},
+                {"name": "Date", "value": "Sat, 27 Dec 2026 10:00:00 +0000"},
+            ],
+            "mimeType": "multipart/alternative",
+            "parts": [
+                {"mimeType": "text/plain", "body": {"data": plain}},
+                {"mimeType": "text/html", "body": {"data": html}},
+            ],
+        }
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = fake.handler
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        msg = gmailer.get_message_full(cfg, "a@example.com", "m1")
+        self.assertEqual(msg["to"], "me@example.com")
+        self.assertEqual(msg["displayText"], "Hello from plain text")
+        self.assertIn("Hello from plain text", msg["bodyText"])
+        self.assertIn("Hello from HTML", msg["bodyText"])
+
+    def test_html_display_text_preserves_paragraph_spacing(self):
+        html = "<p>First paragraph</p><p>Second paragraph<br>with a line break</p><div>Third</div>"
+        display = gmailer._strip_html_to_text(html, preserve_paragraphs=True)
+        compact = gmailer._strip_html_to_text(html)
+        self.assertEqual(display, "First paragraph\n\nSecond paragraph\nwith a line break\n\nThird")
+        self.assertEqual(compact, "First paragraph\nSecond paragraph\nwith a line break\nThird")
+
+    def test_html_display_payload_keeps_paragraph_breaks(self):
+        html = base64.urlsafe_b64encode(b"<p>Hi there</p><p>Second line</p>").decode().rstrip("=")
+        payload = {"mimeType": "text/html", "body": {"data": html}}
+        self.assertEqual(gmailer.extract_text_from_payload(payload, display=True), "Hi there\n\nSecond line")
+        self.assertEqual(gmailer.extract_text_from_payload(payload), "Hi there\nSecond line")
 
 
 if __name__ == "__main__":

@@ -23,11 +23,22 @@ Item {
   property bool cursorActive: true
   property string selectedAccount: ""
   property string groupMode: "all" // all | single
-  property bool previewMode: false
   property string statusLine: ""
   property var codeChoices: []
   property bool codePickerOpen: false
   property int codePickerIndex: 0
+
+  // Gmail-style auto-preview: metadata shows immediately, full body loads async.
+  readonly property int previewFontSize: (service && service.previewFontSize > 0) ? service.previewFontSize : 15
+  property var previewBodies: ({})
+  property string previewRequestId: ""
+  property string previewAccount: ""
+  property string previewId: ""
+  property bool previewLoading: false
+  property string previewError: ""
+
+  onSelectedIndexChanged: root.refreshPreview()
+  onMessagesChanged: root.refreshPreview()
 
   property string pendingCodeRequestId: ""
   property string pendingCodeAccount: ""
@@ -35,12 +46,12 @@ Item {
 
   function open(payloadJson) {
     root.opened = true
-    root.previewMode = false
     root.codePickerOpen = false
     root.codeChoices = []
     root.statusLine = ""
     syncFromService()
     rebuildMessages(true)
+    root.refreshPreview()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
     if (service && service.open) service.open(payloadJson || "{}")
 
@@ -67,6 +78,29 @@ Item {
   function syncFromService() {
     if (!service) return
     root.selectedAccount = service.selectedAccount || root.selectedAccount
+    // If selected account disappeared, fall back to all.
+    if (root.groupMode === "single") {
+      var emails = (service.accounts || []).map(function(a) { return a.email })
+      if (emails.length > 0 && emails.indexOf(root.selectedAccount) < 0) {
+        root.selectedAccount = emails[0]
+      } else if (emails.length === 0) {
+        root.groupMode = "all"
+      }
+    }
+  }
+
+  function selectTab(accountEmail) {
+    if (!accountEmail || accountEmail === "__all__") {
+      root.groupMode = "all"
+      root.selectedIndex = 0
+      rebuildMessages(false)
+      return
+    }
+    root.selectedAccount = String(accountEmail)
+    if (service) service.selectedAccount = root.selectedAccount
+    root.groupMode = "single"
+    root.selectedIndex = 0
+    rebuildMessages(false)
   }
 
   function rebuildMessages(preserveSelection) {
@@ -95,6 +129,73 @@ Item {
   function currentMessage() {
     if (root.selectedIndex < 0 || root.selectedIndex >= root.messages.length) return null
     return root.messages[root.selectedIndex]
+  }
+
+  function previewKey(account, id) {
+    return String(account || "") + "\u0000" + String(id || "")
+  }
+
+  function previewCached() {
+    var msg = currentMessage()
+    if (!msg) return null
+    return root.previewBodies[previewKey(msg.account, msg.id)] || null
+  }
+
+  function previewFrom() {
+    var cached = previewCached()
+    if (cached && cached.from) return String(cached.from)
+    var msg = currentMessage()
+    return msg ? String(msg.from || "") : ""
+  }
+
+  function previewDate() {
+    var cached = previewCached()
+    if (cached && cached.date) return String(cached.date)
+    var msg = currentMessage()
+    return msg ? String(msg.date || "") : ""
+  }
+
+  function previewBodyText() {
+    var cached = previewCached()
+    if (cached && cached.bodyText) return Model.markdownSafe(cached.bodyText)
+    var msg = currentMessage()
+    return msg ? Model.markdownSafe(msg.snippet || "") : strings.t("preview.none")
+  }
+
+  function scrollPreview(delta) {
+    if (!previewFlick) return
+    var maxY = Math.max(0, previewFlick.contentHeight - previewFlick.height)
+    previewFlick.contentY = Math.max(0, Math.min(maxY, previewFlick.contentY + delta))
+  }
+
+  function openPreviewLink(link) {
+    var s = String(link || "").trim()
+    if (/^https?:\/\//i.test(s)) Qt.openUrlExternally(s)
+  }
+
+  function refreshPreview() {
+    var msg = currentMessage()
+    if (!msg) {
+      root.previewAccount = ""
+      root.previewId = ""
+      root.previewLoading = false
+      root.previewError = ""
+      return
+    }
+    var key = previewKey(msg.account, msg.id)
+    root.previewAccount = msg.account
+    root.previewId = msg.id
+    root.previewError = ""
+    if (root.previewBodies[key] !== undefined) {
+      root.previewLoading = false
+      return
+    }
+    root.previewLoading = true
+    root.previewRequestId = String(Date.now()) + "-" + Math.random().toString(16).slice(2)
+    if (!service || !service.requestMessageBody(msg.account, msg.id, root.previewRequestId)) {
+      root.previewLoading = false
+      root.previewError = strings.t("preview.loadFailed")
+    }
   }
 
   function moveSelection(delta) {
@@ -237,6 +338,33 @@ Item {
       root.statusLine = message && message !== "" ? message : strings.t("status.codeLoadFailed")
       statusTimer.restart()
     }
+    function onMessageBody(payload) {
+      if (!payload) return
+      if (payload.requestId && payload.requestId !== root.previewRequestId) return
+      if (payload.account !== root.previewAccount || payload.id !== root.previewId) return
+      var key = previewKey(payload.account, payload.id)
+      var next = ({})
+      for (var k in root.previewBodies) next[k] = root.previewBodies[k]
+      next[key] = {
+        from: String(payload.from || ""),
+        to: String(payload.to || ""),
+        subject: String(payload.subject || ""),
+        date: String(payload.date || ""),
+        bodyText: String(payload.bodyText || "")
+      }
+      var keys = Object.keys(next)
+      if (keys.length > 60) delete next[keys[0]]
+      root.previewBodies = next
+      root.previewLoading = false
+      root.previewError = ""
+    }
+    function onMessageBodyError(payload) {
+      if (!payload) return
+      if (payload.requestId && payload.requestId !== root.previewRequestId) return
+      if (payload.account !== root.previewAccount || payload.id !== root.previewId) return
+      root.previewLoading = false
+      root.previewError = payload.message && payload.message !== "" ? String(payload.message) : strings.t("preview.loadFailed")
+    }
   }
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
@@ -301,17 +429,100 @@ Item {
           RowLayout {
             Layout.fillWidth: true
             spacing: Style.spacing.md
-            Text { textFormat: Text.PlainText; text: strings.t("title"); color: Commons.Color.menu.text; font.family: Style.font.menuFamily; font.pixelSize: Style.font.title; font.bold: true }
-            Text { textFormat: Text.PlainText; text: "(" + String(service ? service.totalUnread : 0) + ")"; color: Util.alpha(Commons.Color.menu.text, 0.75); font.family: Style.font.menuFamily; font.pixelSize: Style.font.body }
-            Item { Layout.fillWidth: true }
-            Text { textFormat: Text.PlainText; text: root.groupMode === "single" ? strings.t("mode.single") : strings.t("mode.all"); color: Util.alpha(Commons.Color.menu.text, 0.7); font.family: Style.font.menuFamily; font.pixelSize: Style.font.caption }
+
+            RowLayout {
+              Layout.preferredWidth: 1
+              Layout.fillWidth: true
+              spacing: Style.spacing.sm
+              Text { textFormat: Text.PlainText; text: strings.t("title"); color: Commons.Color.menu.text; font.family: Style.font.menuFamily; font.pixelSize: Style.font.title; font.bold: true }
+              Text { textFormat: Text.PlainText; text: "(" + String(service ? service.totalUnread : 0) + ")"; color: Util.alpha(Commons.Color.menu.text, 0.75); font.family: Style.font.menuFamily; font.pixelSize: Style.font.body }
+            }
+
+            // Account tabs centered in the title bar.
+            Item {
+              Layout.fillWidth: true
+              Layout.preferredWidth: 2
+              Layout.preferredHeight: Style.space(34)
+              implicitHeight: Style.space(34)
+
+              Flickable {
+                id: tabsFlick
+                anchors.centerIn: parent
+                width: Math.min(parent.width, contentWidth)
+                height: parent.height
+                contentWidth: tabsRow.implicitWidth
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+
+                Row {
+                  id: tabsRow
+                  spacing: Style.space(6)
+                  height: parent.height
+
+                  Button {
+                    foreground: Commons.Color.menu.text
+                    accent: Commons.Color.menu.selectedText
+                    fontFamily: Style.font.menuFamily
+                    fontSize: Style.font.caption
+                    horizontalPadding: Style.space(10)
+                    verticalPadding: Style.space(5)
+                    selected: root.groupMode === "all"
+                    bordered: true
+                    text: strings.t("tab.all") + " (" + String(service ? service.totalUnread : 0) + ")"
+                    onClicked: root.selectTab("__all__")
+                  }
+
+                  Repeater {
+                    model: service ? service.accounts : []
+                    delegate: Button {
+                      required property var modelData
+                      readonly property string email: modelData ? String(modelData.email || "") : ""
+                      readonly property int unread: modelData ? Number(modelData.unreadCount || 0) : 0
+                      foreground: Commons.Color.menu.text
+                      accent: Commons.Color.menu.selectedText
+                      fontFamily: Style.font.menuFamily
+                      fontSize: Style.font.caption
+                      horizontalPadding: Style.space(10)
+                      verticalPadding: Style.space(5)
+                      selected: root.groupMode === "single" && root.selectedAccount === email
+                      bordered: true
+                      text: email + " (" + unread + ")"
+                      onClicked: root.selectTab(email)
+                    }
+                  }
+                }
+              }
+            }
+
+            // Top-right action, balanced against the title on the left so
+            // the account tabs stay centered.
+            Item {
+              Layout.fillWidth: true
+              Layout.preferredWidth: 1
+              Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+
+              Button {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                foreground: Commons.Color.menu.text
+                accent: Commons.Color.menu.selectedText
+                bordered: true
+                borderSpec: Border.flat(Commons.Color.accent, Math.max(1, Style.normalBorderWidth))
+                fontFamily: Style.font.menuFamily
+                fontSize: Style.font.caption
+                horizontalPadding: Style.space(10)
+                verticalPadding: Style.space(5)
+                text: strings.t("action.markAllRead")
+                onClicked: root.markAllRead()
+              }
+            }
           }
 
           Text {
             Layout.fillWidth: true
             textFormat: Text.PlainText
-            text: root.accountStatusLine()
-            color: Util.alpha(Commons.Color.menu.text, 0.72)
+            text: root.statusLine !== "" ? root.statusLine : root.accountStatusLine()
+            color: root.statusLine !== "" ? Commons.Color.menu.selectedText : Util.alpha(Commons.Color.menu.text, 0.72)
             font.family: Style.font.menuFamily
             font.pixelSize: Style.font.caption
             elide: Text.ElideRight
@@ -330,7 +541,7 @@ Item {
               Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.preferredWidth: parent.width * 0.48
+                Layout.preferredWidth: parent.width * 0.42
                 color: Util.alpha(Commons.Color.menu.text, 0.04)
                 radius: Math.max(4, Style.cornerRadius - 2)
 
@@ -390,91 +601,209 @@ Item {
               Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.preferredWidth: parent.width * 0.52
+                Layout.preferredWidth: parent.width * 0.58
                 color: Util.alpha(Commons.Color.menu.text, 0.03)
                 radius: Math.max(4, Style.cornerRadius - 2)
 
                 ColumnLayout {
                   anchors.fill: parent
                   anchors.margins: Style.spacing.md
-                  spacing: Style.space(8)
+                  spacing: Style.space(10)
+                  visible: !!currentMessage()
 
-                  RowLayout {
-                    Layout.fillWidth: true
-                    Text {
-                      Layout.fillWidth: true
-                      textFormat: Text.PlainText
-                      text: root.previewMode && currentMessage() ? (currentMessage().subject || "(No subject)") : strings.t("preview.none")
-                      color: Commons.Color.menu.text
-                      font.family: Style.font.menuFamily
-                      font.pixelSize: Style.font.subtitle
-                      font.bold: true
-                      wrapMode: Text.Wrap
-                      maximumLineCount: 3
-                      elide: Text.ElideRight
-                    }
-                    Text { visible: root.previewMode; textFormat: Text.PlainText; text: "Preview"; color: Util.alpha(Commons.Color.menu.text, 0.55); font.family: Style.font.menuFamily; font.pixelSize: Style.font.caption }
-                  }
-
+                  // Gmail-style subject bar
                   Text {
                     Layout.fillWidth: true
-                    visible: root.previewMode && !!currentMessage()
                     textFormat: Text.PlainText
-                    text: currentMessage() ? ((currentMessage().from || "") + "\n" + (currentMessage().account || "") + (currentMessage().date ? " · " + currentMessage().date : "")) : ""
-                    color: Util.alpha(Commons.Color.menu.text, 0.72)
+                    text: currentMessage() ? (currentMessage().subject || "(No subject)") : ""
+                    color: Commons.Color.menu.text
                     font.family: Style.font.menuFamily
-                    font.pixelSize: Style.font.caption
+                    font.pixelSize: Style.font.subtitle
+                    font.bold: true
                     wrapMode: Text.Wrap
-                    maximumLineCount: 3
+                    maximumLineCount: 2
                     elide: Text.ElideRight
                   }
 
-                  Rectangle { Layout.fillWidth: true; height: 1; color: Util.alpha(Commons.Color.menu.text, 0.1); visible: root.previewMode && !!currentMessage() }
+                  Rectangle { Layout.fillWidth: true; height: 1; color: Util.alpha(Commons.Color.menu.text, 0.1) }
+
+                  // Gmail-style sender row: avatar, sender name/address, recipient, date
+                  RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.space(10)
+
+                    Rectangle {
+                      Layout.preferredWidth: Style.space(36)
+                      Layout.preferredHeight: Style.space(36)
+                      radius: width / 2
+                      color: Model.avatarColor(root.previewFrom())
+
+                      Text {
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: Model.avatarInitial(root.previewFrom())
+                        color: "#ffffff"
+                        font.family: Style.font.menuFamily
+                        font.pixelSize: Style.font.body
+                        font.bold: true
+                      }
+                    }
+
+                    ColumnLayout {
+                      Layout.fillWidth: true
+                      spacing: Style.space(2)
+
+                      RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Style.space(6)
+                        Text {
+                          textFormat: Text.PlainText
+                          text: Model.senderName(root.previewFrom())
+                          color: Commons.Color.menu.text
+                          font.family: Style.font.menuFamily
+                          font.pixelSize: Style.font.bodySmall
+                          font.bold: true
+                          elide: Text.ElideRight
+                          maximumLineCount: 1
+                        }
+                        Text {
+                          Layout.fillWidth: true
+                          textFormat: Text.PlainText
+                          text: (Model.senderAddress(root.previewFrom()) !== Model.senderName(root.previewFrom())) ? ("<" + Model.senderAddress(root.previewFrom()) + ">") : ""
+                          color: Util.alpha(Commons.Color.menu.text, 0.65)
+                          font.family: Style.font.menuFamily
+                          font.pixelSize: Style.font.caption
+                          elide: Text.ElideRight
+                          maximumLineCount: 1
+                        }
+                      }
+
+                      Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: strings.t("preview.to") + " " + (currentMessage() ? currentMessage().account : "")
+                        color: Util.alpha(Commons.Color.menu.text, 0.65)
+                        font.family: Style.font.menuFamily
+                        font.pixelSize: Style.font.caption
+                        elide: Text.ElideRight
+                        maximumLineCount: 1
+                      }
+                    }
+
+                    Text {
+                      Layout.preferredWidth: Style.space(130)
+                      horizontalAlignment: Text.AlignRight
+                      textFormat: Text.PlainText
+                      text: Model.shortDate(root.previewDate(), currentMessage() ? currentMessage().internalDate : "")
+                      color: Util.alpha(Commons.Color.menu.text, 0.6)
+                      font.family: Style.font.menuFamily
+                      font.pixelSize: Style.font.captionSmall
+                      elide: Text.ElideRight
+                      maximumLineCount: 1
+                    }
+                  }
+
+                  // Gmail-like action row (real actions only).
+                  RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.space(6)
+                    Button {
+                      foreground: Commons.Color.menu.text
+                      accent: Commons.Color.menu.selectedText
+                      fontFamily: Style.font.menuFamily
+                      fontSize: Style.font.captionSmall
+                      horizontalPadding: Style.space(8)
+                      verticalPadding: Style.space(4)
+                      text: strings.t("preview.openInGmail")
+                      onClicked: root.openSelectedInGmail()
+                    }
+                    Button {
+                      foreground: Commons.Color.menu.text
+                      accent: Commons.Color.menu.selectedText
+                      fontFamily: Style.font.menuFamily
+                      fontSize: Style.font.captionSmall
+                      horizontalPadding: Style.space(8)
+                      verticalPadding: Style.space(4)
+                      text: strings.t("preview.markRead")
+                      onClicked: root.markSelectedRead()
+                    }
+                    Button {
+                      foreground: Commons.Color.menu.text
+                      accent: Commons.Color.menu.selectedText
+                      fontFamily: Style.font.menuFamily
+                      fontSize: Style.font.captionSmall
+                      horizontalPadding: Style.space(8)
+                      verticalPadding: Style.space(4)
+                      text: strings.t("preview.copyCode")
+                      onClicked: root.copyCodeFromSelection()
+                    }
+                    Item { Layout.fillWidth: true }
+                  }
+
+                  Rectangle { Layout.fillWidth: true; height: 1; color: Util.alpha(Commons.Color.menu.text, 0.1) }
 
                   Flickable {
+                    id: previewFlick
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     contentWidth: width
-                    contentHeight: previewText.implicitHeight
+                    contentHeight: previewBody.implicitHeight
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
 
-                    Text {
-                      id: previewText
+                    Column {
+                      id: previewBody
                       width: parent.width
-                      textFormat: Text.PlainText
-                      wrapMode: Text.Wrap
-                      text: root.previewMode ? (currentMessage() ? (currentMessage().snippet || "") : strings.t("preview.none")) : strings.t("preview.placeholder")
-                      color: Commons.Color.menu.text
-                      font.family: Style.font.menuFamily
-                      font.pixelSize: Style.font.body
+                      spacing: Style.space(14)
+
+                      Text {
+                        width: parent.width
+                        visible: root.previewLoading
+                        textFormat: Text.PlainText
+                        text: strings.t("preview.loading")
+                        color: Util.alpha(Commons.Color.menu.text, 0.5)
+                        font.family: Style.font.menuFamily
+                        font.pixelSize: root.previewFontSize
+                      }
+                      Text {
+                        width: parent.width
+                        visible: root.previewError !== ""
+                        textFormat: Text.PlainText
+                        text: root.previewError
+                        color: Commons.Color.urgent
+                        font.family: Style.font.menuFamily
+                        font.pixelSize: root.previewFontSize
+                      }
+                      Repeater {
+                        id: previewParagraphs
+                        model: Model.previewParagraphs(root.previewBodyText())
+                        Text {
+                          width: parent.width
+                          textFormat: Text.RichText
+                          wrapMode: Text.Wrap
+                          text: modelData
+                          color: Commons.Color.menu.text
+                          font.family: Style.font.menuFamily
+                          font.pixelSize: root.previewFontSize
+                          lineHeight: 1.45
+                          lineHeightMode: Text.ProportionalLineHeight
+                          onLinkActivated: function(link) { root.openPreviewLink(link) }
+                        }
+                      }
                     }
                   }
                 }
-              }
-            }
-          }
 
-          RowLayout {
-            Layout.fillWidth: true
-            spacing: Style.spacing.md
-            Text {
-              Layout.fillWidth: true
-              textFormat: Text.PlainText
-              text: root.statusLine !== "" ? root.statusLine : strings.t("hint.keys")
-              color: Util.alpha(Commons.Color.menu.text, root.statusLine !== "" ? 0.9 : 0.58)
-              font.family: Style.font.menuFamily
-              font.pixelSize: Style.font.caption
-              elide: Text.ElideRight
-              maximumLineCount: 1
-            }
-            Button {
-              foreground: Commons.Color.menu.text
-              accent: Commons.Color.menu.selectedText
-              fontFamily: Style.font.menuFamily
-              fontSize: Style.font.caption
-              text: strings.t("action.markAllRead")
-              onClicked: root.markAllRead()
+                Text {
+                  anchors.centerIn: parent
+                  visible: !currentMessage()
+                  textFormat: Text.PlainText
+                  text: strings.t("preview.none")
+                  color: Util.alpha(Commons.Color.menu.text, 0.6)
+                  font.family: Style.font.menuFamily
+                  font.pixelSize: Style.font.body
+                }
+              }
             }
           }
         }
@@ -535,10 +864,14 @@ Item {
             return
           }
 
-          if (event.key === Qt.Key_Escape) { if (root.previewMode) { root.previewMode = false; event.accepted = true; return } root.close(); event.accepted = true; return }
+          if (event.key === Qt.Key_Escape) { root.close(); event.accepted = true; return }
 
           if (pendingG && event.key === Qt.Key_G && !(event.modifiers & Qt.ShiftModifier)) { pendingG = false; root.selectFirst(); event.accepted = true; return }
           pendingG = false
+
+          // Shift+J/K scroll the preview body without changing the selected email.
+          if ((event.key === Qt.Key_J || event.key === Qt.Key_Down) && (event.modifiers & Qt.ShiftModifier)) { root.scrollPreview(previewFlick ? previewFlick.height * 0.6 : 120); event.accepted = true; return }
+          if ((event.key === Qt.Key_K || event.key === Qt.Key_Up) && (event.modifiers & Qt.ShiftModifier)) { root.scrollPreview(previewFlick ? -previewFlick.height * 0.6 : -120); event.accepted = true; return }
 
           if (event.key === Qt.Key_J || event.key === Qt.Key_Down) { root.moveSelection(1); event.accepted = true; return }
           if (event.key === Qt.Key_K || event.key === Qt.Key_Up) { root.moveSelection(-1); event.accepted = true; return }
@@ -546,7 +879,6 @@ Item {
           if (event.key === Qt.Key_G) { pendingG = true; event.accepted = true; return }
           if (event.key === Qt.Key_H || event.key === Qt.Key_Left) { root.switchAccount(-1); event.accepted = true; return }
           if (event.key === Qt.Key_L || event.key === Qt.Key_Right) { root.switchAccount(1); event.accepted = true; return }
-          if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { root.previewMode = true; event.accepted = true; return }
           if (event.key === Qt.Key_O) { root.openSelectedInGmail(); event.accepted = true; return }
           if (event.key === Qt.Key_M) { root.markSelectedRead(); event.accepted = true; return }
           if (event.key === Qt.Key_A && (event.modifiers & Qt.ShiftModifier)) { root.markAllRead(); event.accepted = true; return }
