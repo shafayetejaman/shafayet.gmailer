@@ -439,9 +439,10 @@ class GmailerTests(unittest.TestCase):
         self.assertEqual(msg["subject"], "Hi")
         self.assertEqual(msg["date"], "Sat, 27 Dec 2026 10:00:00 +0000")
 
-    def test_full_message_display_text_prefers_plain_part(self):
-        # Preview shows plain text once (not plain + HTML alternative twice),
-        # while code detection still scans both alternatives.
+    def test_full_message_display_text_prefers_html_visible_text(self):
+        # Preview shows the HTML part's visible text once (so link labels show
+        # instead of raw hrefs from plain text), while code detection still
+        # scans both alternatives.
         plain = base64.urlsafe_b64encode(b"Hello from plain text").decode().rstrip("=")
         html = base64.urlsafe_b64encode(b"<p>Hello from HTML</p>").decode().rstrip("=")
         fake = FakeApi()
@@ -465,7 +466,7 @@ class GmailerTests(unittest.TestCase):
         cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
         msg = gmailer.get_message_full(cfg, "a@example.com", "m1")
         self.assertEqual(msg["to"], "me@example.com")
-        self.assertEqual(msg["displayText"], "Hello from plain text")
+        self.assertEqual(msg["displayText"], "Hello from HTML")
         self.assertIn("Hello from plain text", msg["bodyText"])
         self.assertIn("Hello from HTML", msg["bodyText"])
 
@@ -481,6 +482,68 @@ class GmailerTests(unittest.TestCase):
         payload = {"mimeType": "text/html", "body": {"data": html}}
         self.assertEqual(gmailer.extract_text_from_payload(payload, display=True), "Hi there\n\nSecond line")
         self.assertEqual(gmailer.extract_text_from_payload(payload), "Hi there\nSecond line")
+
+    def test_html_preview_rich_text_preserves_bold_and_font_sizes(self):
+        html = (
+            "<p>Hello <b>bold</b> and <strong>strong</strong> and <i>italic</i></p>"
+            "<h1>Big heading</h1><h2>Heading</h2>"
+            '<p style="font-size:24px;color:red">Big</p>'
+            '<p style="font-size:72px">Huge</p>'
+            '<font size="5">Larger</font>'
+        )
+        out = gmailer._html_to_preview_rich_text(html)
+        self.assertIn("Hello <b>bold</b> and <b>strong</b> and <i>italic</i>", out)
+        self.assertIn('<span style="font-size:20px;"><b>Big heading</b></span>', out)
+        self.assertIn('<span style="font-size:18px;"><b>Heading</b></span>', out)
+        self.assertIn('<span style="font-size:20px;">Big</span>', out)
+        self.assertIn('<span style="font-size:20px;">Huge</span>', out)
+        self.assertIn('<span style="font-size:17px;">Larger</span>', out)
+        self.assertNotIn("color:red", out)
+        self.assertNotIn("24px", out)
+        self.assertNotIn("72px", out)
+
+    def test_html_preview_rich_text_is_safe_and_keeps_line_breaks(self):
+        html = (
+            '<p>First</p><p><a href="https://example.com/a?x=1&amp;y=2">Click here</a> '
+            '<a href="javascript:alert(1)">bad</a></p>'
+            '<img src="https://evil.example/pixel.png"><script>alert(1)</script>'
+            "<p>A<br>B</p><p></p><p></p><p></p><p>Last</p>"
+        )
+        out = gmailer._html_to_preview_rich_text(html)
+        self.assertIn('<a href="https://example.com/a?x=1&amp;y=2">Click here</a>', out)
+        self.assertNotIn("javascript:", out)
+        self.assertNotIn("evil.example", out)
+        self.assertNotIn("alert", out)
+        self.assertNotIn("<img", out)
+        self.assertNotIn("<script", out)
+        self.assertIn("bad", out)
+        self.assertIn("First<br /><br />", out)
+        self.assertIn("A<br />B", out)
+        self.assertNotIn("<br /><br /><br /><br />", out)
+        self.assertTrue(out.endswith("Last"))
+
+    def test_html_preview_rich_text_caps_blank_lines_at_two_empty_lines(self):
+        html = "<p>A</p>" + "<p></p>" * 8 + "<p>B</p>"
+        out = gmailer._html_to_preview_rich_text(html)
+        self.assertLessEqual(out.count("<br />"), 3)
+
+    def test_get_message_full_returns_sanitized_display_html(self):
+        html = base64.urlsafe_b64encode(b"<p>Hi <b>there</b></p>").decode().rstrip("=")
+        plain = base64.urlsafe_b64encode(b"Hi there").decode().rstrip("=")
+        fake = FakeApi()
+        fake.messages["m1"]["payload"] = {
+            "headers": [{"name": "Subject", "value": "Hi"}],
+            "mimeType": "multipart/alternative",
+            "parts": [
+                {"mimeType": "text/plain", "body": {"data": plain}},
+                {"mimeType": "text/html", "body": {"data": html}},
+            ],
+        }
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = fake.handler
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+        msg = gmailer.get_message_full({"client_id": "x"}, "a@example.com", "m1")
+        self.assertEqual(msg["displayHtml"], "Hi <b>there</b>")
 
     def _make_many_unread(self, n=120):
         # Newest first in list_ids; internalDate increases with index number.

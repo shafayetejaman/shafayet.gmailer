@@ -532,9 +532,15 @@ def _strip_html_to_text(html: str, *, preserve_paragraphs: bool = False) -> str:
     s = re.sub(r"(?is)<(script|style|noscript|head)\b[^>]*>.*?</\1>", " ", s)
     # Line breaks for common block/line tags.
     s = re.sub(r"(?i)<br\s*/?>", "\n", s)
-    block_gap = "\n\n" if preserve_paragraphs else "\n"
-    s = re.sub(r"(?i)</(p|div|li|tr|td|th|h[1-6]|table|section|article|header|footer|pre|blockquote)>", block_gap, s)
-    s = re.sub(r"(?i)<(p|div|li|tr|td|th|h[1-6]|table|section|article|header|footer|pre|blockquote)\b[^>]*>", block_gap, s)
+    if preserve_paragraphs:
+        # Table cells share a line, rows get a single break, and closing block
+        # tags create one blank line between paragraphs (no double gaps).
+        s = re.sub(r"(?i)</(td|th)\s*>", "  ", s)
+        s = re.sub(r"(?i)</tr\s*>", "\n", s)
+        s = re.sub(r"(?i)</(p|div|li|h[1-6]|table|section|article|header|footer|pre|blockquote)\s*>", "\n\n", s)
+    else:
+        s = re.sub(r"(?i)</(p|div|li|tr|td|th|h[1-6]|table|section|article|header|footer|pre|blockquote)\s*>", "\n", s)
+    s = re.sub(r"(?i)<(p|div|li|tr|td|th|h[1-6]|table|section|article|header|footer|pre|blockquote)\b[^>]*>", " ", s)
     # Drop all remaining tags.
     s = re.sub(r"(?s)<[^>]+>", " ", s)
     # Decode a small set of common entities.
@@ -569,12 +575,207 @@ def _strip_html_to_text(html: str, *, preserve_paragraphs: bool = False) -> str:
     return s.strip()
 
 
+def _html_to_preview_rich_text(html: str) -> str:
+    """Convert untrusted email HTML into a minimal, safe Qt rich-text subset.
+
+    Keeps bold/italic/underline/strike, monospace, relative font sizes and
+    http(s) link labels close to the original HTML, while dropping scripts,
+    styles, images and all other markup. Line breaks match
+    _strip_html_to_text(preserve_paragraphs=True), capped at two empty lines.
+    """
+    if not html:
+        return ""
+    import html as html_lib
+    import re
+    from html.parser import HTMLParser
+
+    blocked = {"script", "style", "noscript", "head", "iframe", "object", "embed", "svg", "template", "title"}
+    void = {"area", "base", "br", "col", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+    block_end = {"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "section",
+                 "article", "header", "footer", "pre", "blockquote", "ul", "ol", "td", "th", "tr"}
+    max_font = 20
+    heading_size = {"h1": 20, "h2": 18, "h3": 17, "h4": 16, "h5": 15, "h6": 15}
+    font_size_map = {1: 11, 2: 12, 3: 14, 4: 15, 5: 17, 6: 18, 7: 20}
+    inline_map = {"b": "b", "strong": "b", "i": "i", "em": "i", "cite": "i",
+                  "u": "u", "ins": "u", "s": "s", "del": "s", "strike": "s"}
+    mono_tags = {"code", "tt", "kbd", "samp"}
+
+    def _px_from_style(style: str) -> int:
+        m = re.search(r"(?:^|;)\s*font-size\s*:\s*(\d+(?:\.\d+)?)\s*(px|pt|em|rem|%)", style, re.I)
+        if not m:
+            return 0
+        try:
+            n = float(m.group(1))
+            unit = m.group(2).lower()
+            if unit == "px":
+                px = n
+            elif unit == "pt":
+                px = n * 4 / 3
+            else:
+                px = n * (15 if unit in ("em", "rem") else 0.15)
+            return max(10, min(max_font, round(px)))
+        except Exception:
+            return 0
+
+    def _bold_from_style(style: str) -> bool:
+        return bool(re.search(r"(?:^|;)\s*font-weight\s*:\s*(bold|bolder|[6-9]00)\b", style, re.I))
+
+    def _safe_href(raw: str) -> str:
+        href = html_lib.unescape(raw or "").strip()
+        return href if re.match(r"^https?://", href, re.I) else ""
+
+    class _Sanitizer(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.parts: list[str] = []
+            # Stack of emitted opening tags; "" marks a block boundary.
+            self.stack: list[str] = []
+            self.ignored: list[str] = []
+
+        def _emit(self, text: str) -> None:
+            if not self.ignored:
+                self.parts.append(text)
+
+        def _text(self, data: str) -> None:
+            if not self.ignored:
+                cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", data)
+                if cleaned:
+                    self._emit(html_lib.escape(re.sub(r"[ \t\r\f\v]+", " ", cleaned), quote=False))
+
+        def handle_data(self, data: str) -> None:
+            self._text(data)
+
+        def handle_entityref(self, name: str) -> None:
+            self._text(f"&{name};")
+
+        def handle_charref(self, name: str) -> None:
+            self._text(f"&#{name};")
+
+        def handle_comment(self, data: str) -> None:
+            pass
+
+        def handle_decl(self, decl: str) -> None:
+            pass
+
+        def handle_pi(self, data: str) -> None:
+            pass
+
+        def unknown_decl(self, data: str) -> None:
+            pass
+
+        def _open(self, wrappers: list[str], boundary: bool = False) -> None:
+            if boundary:
+                self.stack.append("")
+            for w in wrappers:
+                self.stack.append(w)
+                self._emit("<" + w + ">")
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            tag = tag.lower()
+            attr = {k.lower(): (v or "") for k, v in attrs}
+            if tag in blocked:
+                if tag not in void:
+                    self.ignored.append(tag)
+                return
+            if self.ignored:
+                return
+            if tag == "br":
+                self._emit("<br />")
+            elif tag == "hr":
+                self._emit("<br /><br /><hr /><br /><br />")
+            elif tag == "img":
+                return
+            elif tag == "li":
+                self.stack.append("")
+                self._emit("•&nbsp;")
+            elif tag in inline_map:
+                self._open([inline_map[tag]])
+            elif tag in mono_tags:
+                self._open(['span style="font-family:monospace;"'])
+            elif tag == "a":
+                href = _safe_href(attr.get("href", ""))
+                self._open(['a href="' + html_lib.escape(href, quote=True) + '"'] if href else [], boundary=True)
+            elif tag in heading_size:
+                self._open([f'span style="font-size:{heading_size[tag]}px;"', "b"], boundary=True)
+            elif tag in ("font", "span", "p", "div", "td", "th", "small", "big", "blockquote", "pre",
+                         "table", "section", "article", "header", "footer", "ul", "ol"):
+                size = 0
+                if tag == "small":
+                    size = 12
+                elif tag == "big":
+                    size = 17
+                elif tag == "font":
+                    try:
+                        lvl = int(attr.get("size", "0"))
+                        size = font_size_map.get(lvl, 0) if 1 <= lvl <= 7 else _px_from_style(attr.get("size", ""))
+                    except ValueError:
+                        pass
+                style = attr.get("style", "")
+                size = _px_from_style(style) or size
+                bold = _bold_from_style(style) or tag == "th"
+                wrappers = []
+                if size:
+                    wrappers.append(f'span style="font-size:{size}px;"')
+                if bold:
+                    wrappers.append("b")
+                self._open(wrappers, boundary=True)
+
+        def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            tag = tag.lower()
+            if tag == "br":
+                self._emit("<br />")
+            elif tag == "hr":
+                self._emit("<br /><br /><hr /><br /><br />")
+
+        def handle_endtag(self, tag: str) -> None:
+            tag = tag.lower()
+            if self.ignored:
+                if tag == self.ignored[-1]:
+                    self.ignored.pop()
+                return
+            target = inline_map.get(tag, "a" if tag == "a" else "")
+            # Unwind wrappers opened inside this element, stopping at its block
+            # boundary (or after the matching inline wrapper), then add spacing.
+            while self.stack:
+                top = self.stack.pop()
+                if not top:
+                    break
+                self._emit("</" + top.split(" ", 1)[0] + ">")
+                if target and top.split(" ", 1)[0] == target:
+                    break
+            if tag in block_end:
+                self._emit("&nbsp;&nbsp;" if tag in ("td", "th") else "<br />" if tag == "tr" else "<br /><br />")
+
+        def finish(self) -> str:
+            while self.stack:
+                top = self.stack.pop()
+                if top:
+                    self._emit("</" + top.split(" ", 1)[0] + ">")
+            s = "".join(self.parts)
+            # Clean whitespace around line breaks and cap blank lines at two.
+            s = re.sub(r"[ \t]+", " ", s)
+            s = re.sub(r"<br />\s+", "<br />", s)
+            s = re.sub(r"(?:\s|&nbsp;)+<br />", "<br />", s)
+            s = re.sub(r"(?:\s|&nbsp;)+<hr />", "<hr />", s)
+            s = re.sub(r"(?:&nbsp;)+$", "", s)
+            s = re.sub(r"(?:<br />\s*){4,}", "<br /><br /><br />", s)
+            s = re.sub(r"^(?:<br />\s*)+", "", s)
+            s = re.sub(r"(?:\s*<br />)+$", "", s)
+            return s.strip()
+
+    parser = _Sanitizer()
+    parser.feed(html)
+    parser.close()
+    return parser.finish()
+
+
 def extract_text_from_payload(payload: dict[str, Any], *, display: bool = False) -> str:
     """Extract plain text from a Gmail message payload.
 
     For code detection both text/plain and text/html are combined. For display,
-    prefer the text/plain part and fall back to stripped text/html, so the same
-    message isn't shown twice. Never renders HTML or loads remote content.
+    prefer stripped text/html (visible link labels, no raw hrefs) and fall back
+    to text/plain, so the same message isn't shown twice. Never renders HTML or
+    loads remote content.
     """
     if not isinstance(payload, dict):
         return ""
@@ -601,7 +802,9 @@ def extract_text_from_payload(payload: dict[str, Any], *, display: bool = False)
     plain_text = "\n".join(p for p in plain_parts if p.strip())
     html_text = "\n".join(h for h in html_parts if h.strip())
     if display:
-        return plain_text or html_text
+        # Prefer the HTML part's visible text so link labels show instead of
+        # raw hrefs from the plain-text alternative; fall back to plain text.
+        return html_text or plain_text
     # Include both: some messages put the code only in the HTML alternative.
     if plain_text and html_text:
         return plain_text + "\n" + html_text
@@ -619,6 +822,35 @@ def extract_text_from_payload(payload: dict[str, Any], *, display: bool = False)
             return _strip_html_to_text(text, preserve_paragraphs=display)
         return text
     return ""
+
+
+def extract_preview_html(payload: dict[str, Any]) -> str:
+    """Build a sanitized Qt rich-text preview from a message's HTML part(s)."""
+    if not isinstance(payload, dict):
+        return ""
+    parts: list[str] = []
+
+    def walk(part: dict[str, Any]) -> None:
+        if not isinstance(part, dict):
+            return
+        mime = (part.get("mimeType") or "").lower()
+        body = part.get("body") or {}
+        data = body.get("data")
+        if isinstance(data, str) and data and mime == "text/html":
+            parts.append(_html_to_preview_rich_text(decode_base64url(data)))
+        for child in part.get("parts") or []:
+            if isinstance(child, dict):
+                walk(child)
+
+    walk(payload)
+    if not parts:
+        body = payload.get("body") or {}
+        data = body.get("data")
+        if isinstance(data, str) and data:
+            text = decode_base64url(data)
+            if "<" in text and ">" in text:
+                parts.append(_html_to_preview_rich_text(text))
+    return "<br /><br />".join(p for p in parts if p.strip())
 
 
 def get_message_full(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, Any] | None:
@@ -644,6 +876,7 @@ def get_message_full(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, 
         "snippet": resp.get("snippet", "") or "",
         "bodyText": extract_text_from_payload(payload),
         "displayText": extract_text_from_payload(payload, display=True),
+        "displayHtml": extract_preview_html(payload),
         "attachments": attachments,
     }
 
@@ -1781,6 +2014,7 @@ def daemon_loop() -> int:
                                 "subject": msg.get("subject", ""),
                                 "date": msg.get("date", ""),
                                 "bodyText": msg.get("displayText", "") or msg.get("bodyText", "") or msg.get("snippet", ""),
+                                "bodyHtml": msg.get("displayHtml", ""),
                                 "attachments": msg.get("attachments", []) or [],
                             })
                         else:

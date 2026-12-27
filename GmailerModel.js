@@ -19,19 +19,21 @@ function neutralText(value) {
   return s.replace(/[ \t]+/g, " ").trim();
 }
 
-function markdownSafe(value) {
-  if (value === null || value === undefined) return "";
-  var s = String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
-  s = s.replace(/\r\n?/g, "\n");
-  // MarkdownText also accepts a subset of HTML and entities; email content is
-  // untrusted, so strip raw markup and remote image syntax before rendering.
-  s = s.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ");
-  s = s.replace(/<(script|style)\b[^>]*>[\s\S]*$/gi, " ");
-  s = s.replace(/!\[[^\]]*\]\([^)]*\)/g, " ");
-  s = s.replace(/<[^>]*>/g, " ");
-  s = s.replace(/[<>]/g, " ");
-  s = s.replace(/&(?:[a-z][a-z0-9]*|#[0-9]+|#x[0-9a-f]+);/gi, " ");
-  return s;
+function decodeHtmlEntities(s) {
+  var named = {
+    "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"',
+    "&apos;": "'", "&#39;": "'", "&mdash;": "\u2014", "&ndash;": "\u2013",
+    "&hellip;": "\u2026", "&copy;": "\u00A9", "&reg;": "\u00AE"
+  };
+  for (var k in named) s = s.split(k).join(named[k]);
+  s = s.replace(/&#x([0-9a-f]+);/gi, function(m, hex) {
+    var cp = parseInt(hex, 16);
+    return (isFinite(cp) && cp >= 0 && cp <= 0x10FFFF) ? String.fromCodePoint(cp) : " ";
+  });
+  return s.replace(/&#([0-9]+);/g, function(m, dec) {
+    var cp = parseInt(dec, 10);
+    return (isFinite(cp) && cp >= 0 && cp <= 0x10FFFF) ? String.fromCodePoint(cp) : " ";
+  });
 }
 
 function escapeHtml(value) {
@@ -42,30 +44,188 @@ function escapeHtml(value) {
     .replace(/"/g, "&quot;");
 }
 
-function linkifySafeHtml(s) {
-  // s is already HTML-escaped; auto-link http(s) URLs like Gmail's plain text view.
-  return s.replace(/\bhttps?:\/\/[^\s<>"']+/gi, function(url) {
-    var trailing = "";
-    var clean = url.replace(/[.,;:!?\]})]+$/, function(m) { trailing = m; return ""; });
-    if (!/^https?:\/\//i.test(clean)) return url;
-    return '<a href="' + clean + '">' + clean + '</a>' + trailing;
-  });
+function safeMarkdownUrl(dest) {
+  var d = String(dest || "").trim();
+  if (d.charAt(0) === "<" && d.charAt(d.length - 1) === ">") d = d.slice(1, -1).trim();
+  return /^https?:\/\//i.test(d) ? d : "";
 }
 
-function previewParagraphs(value) {
-  // Return one safe rich-text paragraph per blank-line-separated block so the
-  // QML preview can space paragraphs like Gmail without interpreting email
-  // content as markup or Markdown.
-  var raw = markdownSafe(value);
-  raw = raw.split("\n").map(function(line) { return line.replace(/[ \t]+$/g, ""); }).join("\n");
-  var blocks = raw.split(/\n[ \t]*\n+/);
-  var out = [];
-  for (var i = 0; i < blocks.length; i++) {
-    var block = blocks[i].replace(/^\n+|\n+$/g, "").trim();
-    if (!block) continue;
-    out.push(linkifySafeHtml(escapeHtml(block).replace(/\n/g, "<br>")));
+function markdownSafe(value) {
+  if (value === null || value === undefined) return "";
+  var s = String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+  s = s.replace(/\r\n?/g, "\n");
+  // Email content is untrusted: strip raw HTML, comments and Markdown images
+  // (which can load remote resources) before building safe rich text.
+  var blockTags = "(script|style|noscript|head|iframe|object|embed)";
+  s = s.replace(/<!--[\s\S]*?-->/g, " ");
+  s = s.replace(new RegExp("<" + blockTags + "\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>", "gi"), " ");
+  s = s.replace(new RegExp("<" + blockTags + "\\b[^>]*>[\\s\\S]*$", "gi"), " ");
+  // Match real HTML tags only, so math/code like "if (a <b && c > d)" survives.
+  s = s.replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[a-zA-Z_:][a-zA-Z0-9_:.-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g, " ");
+  // Strip Markdown image syntax (remote tracking pixels); keep the alt text.
+  s = s.replace(/!\[([^\]]*)\]\((?:<[^>]*>|[^)\s]*)(?:\s+["'][^"']*["'])?\s*\)/g, "$1");
+  s = s.replace(/!\[([^\]]*)\]/g, "$1");
+  // Inline links: allow http(s) destinations only; otherwise show the label as plain text.
+  s = s.replace(/\[([^\]]*)\]\(\s*(<[^>]*>|(?:[^()\s]|\([^()\s]*\))*)(?:\s+["'][^"']*["'])?\s*\)/g, function(m, label, dest) {
+    var href = safeMarkdownUrl(dest);
+    return href ? ("[" + label + "](" + href + ")") : label;
+  });
+  // Angle-bracket autolinks: drop the brackets and non-http(s) schemes.
+  s = s.replace(/<([a-zA-Z][a-zA-Z0-9+.-]*:[^<>]*)>/g, "$1");
+  // Reference-style link definitions: drop non-http(s) destinations.
+  s = s.replace(/^([ \t]{0,3}\[[^\]]+\]:[ \t]*)(<[^>]*>|\S+)[ \t]*$/gm, function(m, prefix, dest) {
+    return safeMarkdownUrl(dest) ? m : "";
+  });
+  // Decode entities now; escapeHtml() will re-escape them safely for rich text.
+  return decodeHtmlEntities(s);
+}
+
+function formatInlineMarkdown(s) {
+  // s is already HTML-escaped. Use stashed tokens so URLs inside generated
+  // anchors and code spans are never re-parsed by later inline rules.
+  var tokens = [];
+  function stash(html) { tokens.push(html); return "\u0001" + (tokens.length - 1) + "\u0002"; }
+
+  s = s.replace(/`([^`\n]+)`/g, function(m, code) {
+    return stash('<span style="font-family:monospace;">' + code + "</span>");
+  });
+  s = s.replace(/\[([^\]]*)\]\(\s*(<[^>]*>|(?:[^()\s]|\([^()\s]*\))*)\s*\)/g, function(m, label, dest) {
+    var href = safeMarkdownUrl(dest);
+    if (!href) return label;
+    return stash('<a href="' + href.replace(/"/g, "&quot;") + '">' + formatInlineMarkdown(label) + "</a>");
+  });
+  // Bare URLs in plain text: keep them clickable but show only the host,
+  // so long hrefs don't clutter the preview like raw links.
+  s = s.replace(/\bhttps?:\/\/[^\s<>"']+/gi, function(url) {
+    var clean = url.replace(/[.,;:!?\]})]+$/, "");
+    if (!clean) return url;
+    var host = clean.replace(/^https?:\/\//i, "").split(/[/?#]/, 1)[0].replace(/^www\./i, "");
+    return '<a href="' + clean.replace(/"/g, "&quot;") + '">' + (host || "Link") + "</a>" + url.slice(clean.length);
+  });
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+       .replace(/__([^_\n]+)__/g, "<b>$1</b>")
+       .replace(/\*([^*\n][^*]*?)\*/g, "<i>$1</i>")
+       .replace(/(^|[^\w])_([^_\n][^_]*?)_(?!\w)/g, "$1<i>$2</i>")
+       .replace(/~~([^~\n]+)~~/g, "<s>$1</s>");
+  return s.replace(/\u0001(\d+)\u0002/g, function(m, idx) { return tokens[Number(idx)] || ""; });
+}
+
+function formatMarkdownLine(line) {
+  var s = line.replace(/[ \t]+$/g, "");
+  if (!s.trim()) return "";
+  var m;
+  if ((m = s.match(/^\s*(#{1,6})\s+(.+)$/))) {
+    return "<b>" + formatInlineMarkdown(escapeHtml(m[2])) + "</b>";
   }
-  return out;
+  if (/^\s*(?:[-*_]\s*){3,}$/.test(s)) return "<hr />";
+  if ((m = s.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/))) {
+    var indent = Math.floor(m[1].replace(/\t/g, "  ").length / 2);
+    var pad = Array(indent + 1).join("&nbsp;&nbsp;");
+    var bullet = /^\d/.test(m[2]) ? (m[2] + "&nbsp;") : "\u2022&nbsp;";
+    return pad + bullet + formatInlineMarkdown(escapeHtml(m[3]));
+  }
+  if ((m = s.match(/^\s*>\s?(.*)$/))) {
+    return "&nbsp;&nbsp;&nbsp;&nbsp;" + formatInlineMarkdown(escapeHtml(m[1]));
+  }
+  return formatInlineMarkdown(escapeHtml(s));
+}
+
+function previewRichText(value) {
+  var raw = markdownSafe(value);
+  // Cap runs of blank lines at 2 empty lines (3 newlines).
+  raw = raw.replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, "\n\n\n");
+  var lines = raw.split("\n").map(function(l) { return l.replace(/[ \t]+$/g, ""); });
+  var out = [];
+  var inCode = false;
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) {
+      out.push(line ? ('<span style="font-family:monospace;">' + escapeHtml(line) + "</span>") : "");
+    } else {
+      out.push(formatMarkdownLine(line));
+    }
+  }
+  // One <br /> per source line keeps HTML-like line breaks; blank lines add
+  // only one empty line each, with no paragraph margins.
+  return out.join("<br />");
+}
+
+function sanitizePreviewHtml(value, maxSize) {
+  // Final allowlist pass over the sanitized rich text from the Python side.
+  if (value === null || value === undefined) return "";
+  var cap = Number(maxSize);
+  if (!isFinite(cap) || cap < 10) cap = 20;
+  cap = Math.min(20, Math.round(cap));
+  var s = String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+  var out = [];
+  var stack = [];
+  var known = { b: "b", strong: "b", i: "i", em: "i", u: "u", ins: "u", s: "s", del: "s", strike: "s", span: "span", a: "a", br: "br", hr: "hr" };
+  var re = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>|(&(?:[a-z][a-z0-9]*|#[0-9]+|#x[0-9a-f]+);)/gi;
+  var last = 0, m;
+
+  function plainText(chunk) {
+    chunk = chunk.replace(/&(?!(?:[a-z][a-z0-9]*|#[0-9]+|#x[0-9a-f]+);)/gi, "&amp;");
+    out.push(chunk.replace(/</g, "&lt;").replace(/>/g, "&gt;"));
+  }
+  function closeTo(name) {
+    while (stack.length) {
+      var top = stack.pop();
+      out.push("</" + top + ">");
+      if (top === name) return;
+    }
+  }
+
+  while ((m = re.exec(s)) !== null) {
+    if (m.index > last) plainText(s.slice(last, m.index));
+    last = re.lastIndex;
+    if (m[4]) { out.push(m[4]); continue; }
+    var tag = known[String(m[2] || "").toLowerCase()];
+    if (!tag) continue;
+    if (m[1] === "/") {
+      if (tag === "br" || tag === "hr") continue;
+      closeTo(tag);
+      continue;
+    }
+    var attrs = m[3] || "";
+    if (tag === "br" || tag === "hr") {
+      out.push("<" + tag + " />");
+    } else if (tag === "span") {
+      var sizeMatch = attrs.match(/font-size\s*:\s*(\d+(?:\.\d+)?)px/i);
+      var style = "";
+      if (sizeMatch) {
+        var px = Math.max(10, Math.min(cap, Math.round(Number(sizeMatch[1]))));
+        style = "font-size:" + px + "px;";
+      } else if (/font-family\s*:\s*monospace/i.test(attrs)) {
+        style = "font-family:monospace;";
+      }
+      out.push(style ? ('<span style="' + style + '">') : "<span>");
+      stack.push("span");
+    } else if (tag === "a") {
+      var hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      var href = hrefMatch ? String(hrefMatch[1] !== undefined ? hrefMatch[1] : hrefMatch[2])
+        .replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim() : "";
+      if (/^https?:\/\//i.test(href)) {
+        out.push('<a href="' + href.replace(/&/g, "&amp;").replace(/"/g, "&quot;") + '">');
+        stack.push("a");
+      } else {
+        out.push("<span>");
+        stack.push("span");
+      }
+    } else {
+      out.push("<" + tag + ">");
+      stack.push(tag);
+    }
+  }
+  if (last < s.length) plainText(s.slice(last));
+  while (stack.length) out.push("</" + stack.pop() + ">");
+  return out.join("")
+    .replace(/(?:<br \/>\s*){4,}/g, "<br /><br /><br />")
+    .replace(/^(?:<br \/>\s*)+/, "")
+    .replace(/(?:\s*<br \/>)+$/, "");
 }
 
 function senderName(fromValue) {
@@ -90,21 +250,18 @@ function senderAddress(fromValue) {
 
 function shortDate(dateValue, internalDate) {
   var v = safeText(dateValue).trim();
-  if (v) {
-    // Trim long RFC822 date for list display.
-    // Example: Sat, 27 Dec 2026 10:23:45 +0000
-    var parts = v.split(" ");
-    if (parts.length >= 5) return parts.slice(0, 5).join(" ");
-    return v;
-  }
-  if (internalDate) {
-    var n = Number(internalDate);
-    if (!isNaN(n) && n > 0) {
-      var d = new Date(n);
-      return Qt.formatDateTime(d, "ddd MMM d hh:mm");
+  var d = v ? new Date(v) : null;
+  if (!d || isNaN(d.getTime())) {
+    if (internalDate) {
+      var n = Number(internalDate);
+      if (!isNaN(n) && n > 0) d = new Date(n);
     }
   }
-  return "";
+  if (d && !isNaN(d.getTime())) {
+    // Local 12-hour time with AM/PM (e.g. "Sun, 27 Dec 4:31 PM").
+    return Qt.formatDateTime(d, "ddd MMM d h:mm AP");
+  }
+  return v;
 }
 
 function accountLabel(email) {

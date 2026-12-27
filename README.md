@@ -11,7 +11,7 @@
 - `A` / `o` mark-all-read actions still cover **all** matching unread mail across accounts (not just the 100 shown).
 - With >100 unread, older messages that slide into the capped list after you read one are not treated as new notifications; only messages newer than the last successful poll watermark notify.
 - Keyboard-driven panel (no bar widget/icon)
-- Gmail-style reading pane with auto-preview: switching emails immediately shows the subject, sender avatar/name/address, recipient, date, action buttons, and the full message body with Gmail-like paragraph spacing and clickable `http(s)` links (fetched asynchronously; untrusted HTML and remote image syntax are stripped, no HTML rendering or remote loading)
+- Gmail-style reading pane with auto-preview: switching emails immediately shows the subject, sender avatar/name/address, recipient, date, action buttons, and the full message body rendered as safe rich text — bold/italic/underline, headings and larger fonts, lists, quotes, code, and clickable `http(s)` links — while preserving the original line breaks and capping blank lines at two empty lines; fetched asynchronously, with untrusted HTML, remote images and unsafe links stripped
 - Preview does **not** mark mail read
 - `o` opens the selected message in Gmail (correct account) and then marks **all matching unread mail in all accounts** as read
 - `m` marks only the selected message as read
@@ -193,8 +193,8 @@ Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mo
 - Non-sensitive local state/UI settings are stored in `~/.local/state/omarchy/gmailer/`.
 - The helper never logs tokens, message bodies, or verification codes.
 - Email content is treated as untrusted:
-  - QML renders labels with `textFormat: Text.PlainText`; the preview body is HTML-escaped and split into paragraphs before rendering as rich text, with only `http(s)` links made clickable
-  - no HTML from email is rendered, no remote image loading
+  - QML renders labels with `textFormat: Text.PlainText`; the preview body is sanitized into a safe Qt rich-text subset (never raw email HTML) in Python and re-checked in JS, preserving bold and relative font sizes while allowing only `http(s)` links
+  - no raw HTML from email is rendered, no remote image loading
   - notification text is neutralized (markup-shaped content stripped) before sending
   - detected codes are never shown in the notification (the snippet is omitted and code-like digits in the subject are redacted when a code was detected)
 - No email data is passed through a shell command. External commands use argument arrays (`wl-copy`, `xdg-open`, `spd-say`, `canberra-gtk-play`, `omarchy-notification-send`, `python3 … notify-click`).
