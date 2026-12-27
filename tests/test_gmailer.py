@@ -690,13 +690,24 @@ class GmailerTests(unittest.TestCase):
         self.assertEqual(st["accounts"]["a@example.com"].get("lastNotifiedInternalDate"), "1120")
         self.assertEqual(rt.last_internal_date, "1120")
 
-    def test_notified_ids_history_still_capped_at_2000(self):
+    def test_id_history_capped_at_100(self):
         st = {"accounts": {}}
-        for i in range(2100):
+        for i in range(150):
             gmailer.mark_notified(st, "a@example.com", f"n{i}")
-        self.assertEqual(len(st["accounts"]["a@example.com"]["notifiedIds"]), 2000)
-        self.assertEqual(st["accounts"]["a@example.com"]["notifiedIds"][0], "n100")
-        self.assertEqual(st["accounts"]["a@example.com"]["notifiedIds"][-1], "n2099")
+        self.assertEqual(len(st["accounts"]["a@example.com"]["notifiedIds"]), 100)
+        self.assertEqual(st["accounts"]["a@example.com"]["notifiedIds"][0], "n50")
+        self.assertEqual(st["accounts"]["a@example.com"]["notifiedIds"][-1], "n149")
+
+        rt = gmailer.AccountRuntime("a@example.com")
+        rt.known_ids = {f"k{i}" for i in range(150)}
+        gmailer.persist_account_runtime(st, rt)
+        known = st["accounts"]["a@example.com"]["knownIds"]
+        self.assertEqual(len(known), 100)
+        self.assertEqual(known, sorted(known))
+        self.assertTrue(set(known).issubset({f"k{i}" for i in range(150)}))
+        # deterministic across repeated persistence
+        gmailer.persist_account_runtime(st, rt)
+        self.assertEqual(st["accounts"]["a@example.com"]["knownIds"], known)
 
 
 if __name__ == "__main__":

@@ -1150,10 +1150,11 @@ def account_state(st: dict[str, Any], email: str) -> dict[str, Any]:
 def persist_account_runtime(st: dict[str, Any], rt: AccountRuntime) -> None:
     acct = account_state(st, rt.email)
     acct["historyId"] = rt.history_id
-    # Keep bounded known ids.
-    known = list(rt.known_ids)
-    if len(known) > 2000:
-        known = known[-2000:]
+    # Keep stored ID history bounded to the same 100-entry window as the list.
+    # Sort for deterministic trimming (known_ids is a set, not time-ordered).
+    known = sorted(rt.known_ids)
+    if len(known) > MAX_MESSAGES:
+        known = known[-MAX_MESSAGES:]
     acct["knownIds"] = known
     acct["seeded"] = rt.seeded
     # Only advance the notification watermark after a successful poll/sync.
@@ -1243,8 +1244,8 @@ def mark_notified(st: dict[str, Any], email: str, msg_id: str) -> None:
         n = []
     if msg_id not in n:
         n.append(msg_id)
-    if len(n) > 2000:
-        n = n[-2000:]
+    if len(n) > MAX_MESSAGES:
+        n = n[-MAX_MESSAGES:]
     acct["notifiedIds"] = n
 
 
