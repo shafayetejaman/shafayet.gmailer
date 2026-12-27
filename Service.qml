@@ -116,6 +116,9 @@ Item {
     ensureSelectedAccount()
   }
 
+  signal codeCandidates(string account, string messageId, var candidates, string requestId)
+  signal codeCandidatesError(string account, string messageId, string message, string requestId)
+
   function sendCommand(obj) {
     if (!helperProc.running) return false
     try {
@@ -130,6 +133,15 @@ Item {
   function markRead(account, id) { sendCommand({cmd: "mark_read", account: account, id: id}) }
   function markAllRead() { sendCommand({cmd: "mark_all_read"}) }
   function openAndMarkAllRead(account, id) { sendCommand({cmd: "open_mark_all_read", account: account, id: id}) }
+  function requestCodeCandidates(account, id, requestId) {
+    return sendCommand({cmd: "get_code_candidates", account: account, id: id, requestId: requestId || ""})
+  }
+
+  function notifyActionText(action) {
+    if (action === "copy") return "Click to copy code"
+    if (action === "choose") return "Click to choose a code"
+    return "Click to mark all read"
+  }
 
   function notifyNewMail(account, message) {
     if (_suppressNotificationsUntilState) return
@@ -138,13 +150,32 @@ Item {
     if (_seenNotificationKeys[key]) return
     _seenNotificationKeys[key] = true
 
-    var from = Model.senderName((message && message.from) || "")
-    var subject = Model.safeText((message && message.subject) || "(No subject)")
-    var body = Model.safeText((message && message.snippet) || "")
+    var from = Model.neutralText(Model.senderName((message && message.from) || ""))
+    var subject = Model.neutralText((message && message.subject) || "(No subject)")
+    var body = Model.neutralText((message && message.snippet) || "")
+    var accountEmail = String(account || "")
+    var messageId = String((message && message.id) || "")
+    var action = String((message && message.clickAction) || "mark_read")
+    var actionText = notifyActionText(action)
+
     // Neutralize markup before it reaches notifications by using plain strings only.
-    var summary = from !== "" ? from : String(account || "Gmail")
-    var text = subject + (body !== "" ? "\n" + body : "")
-    Quickshell.execDetached(["notify-send", "--app-name=Gmailer", "--", summary, text])
+    var summary = from !== "" ? from : (accountEmail !== "" ? accountEmail : "Gmail")
+    if (summary.charAt(0) === "-") summary = "New email: " + summary.replace(/^-+/, "")
+    // Never show a detected code in the notification; omit the snippet when a
+    // code was detected (the snippet often contains the code itself).
+    var text = subject + (action === "mark_read" && body !== "" ? "\n" + body : "") + "\n" + actionText
+    if (text.charAt(0) === "-") text = " " + text
+
+    // Use omarchy-notification-send. --exec must be last and its command is passed
+    // as argv words (no shell). Never pass email content/codes.
+    Quickshell.execDetached([
+      "omarchy-notification-send",
+      "--app-name", "Gmailer",
+      "-i", root.pluginDir + "/gmail-icon.svg",
+      summary,
+      text,
+      "--exec", "python3", root.helperPath, "notify-click", accountEmail, messageId
+    ])
 
     if (root.soundEnabled) playSound()
     if (root.voiceEnabled) speakSender(from)
@@ -195,6 +226,14 @@ Item {
         Quickshell.execDetached(["xdg-open", url])
         root.openUrl(url)
       }
+      return
+    }
+    if (obj.type === "code_candidates") {
+      root.codeCandidates(String(obj.account || ""), String(obj.id || ""), Array.isArray(obj.candidates) ? obj.candidates : [], String(obj.requestId || ""))
+      return
+    }
+    if (obj.type === "code_candidates_error") {
+      root.codeCandidatesError(String(obj.account || ""), String(obj.id || ""), String(obj.message || "Could not read message"), String(obj.requestId || ""))
       return
     }
     if (obj.type === "info" || obj.type === "error") {

@@ -315,6 +315,15 @@ def list_message_ids(cfg: dict[str, Any], email: str, *, limit: int | None = MAX
             return ids
 
 
+def _header_map(payload: dict[str, Any]) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for h in (payload.get("headers") or []):
+        name = (h.get("name") or "").lower()
+        if name in ("from", "subject", "date"):
+            headers[name] = h.get("value") or ""
+    return headers
+
+
 def get_message_metadata(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, Any] | None:
     try:
         resp = gmail_get_valid("GET", f"/messages/{urllib.parse.quote(msg_id, safe='')}", cfg, email,
@@ -325,12 +334,8 @@ def get_message_metadata(cfg: dict[str, Any], email: str, msg_id: str) -> dict[s
         if e.status == 404:
             return None
         raise
-    headers = {}
     payload = resp.get("payload") or {}
-    for h in payload.get("headers") or []:
-        name = (h.get("name") or "").lower()
-        if name in ("from", "subject", "date"):
-            headers[name] = h.get("value") or ""
+    headers = _header_map(payload)
     return {
         "id": resp.get("id", msg_id),
         "threadId": resp.get("threadId", ""),
@@ -342,6 +347,161 @@ def get_message_metadata(cfg: dict[str, Any], email: str, msg_id: str) -> dict[s
         "snippet": resp.get("snippet", "") or "",
         "labelIds": resp.get("labelIds", []) or [],
     }
+
+
+def decode_base64url(data: str) -> str:
+    if not data:
+        return ""
+    # Gmail uses URL-safe base64 without padding.
+    pad = "=" * ((4 - len(data) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode((data + pad).encode("ascii")).decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _strip_html_to_text(html: str) -> str:
+    """Convert HTML to plain text without rendering or loading remote content.
+
+    This is a best-effort extractor for verification-code discovery only.
+    """
+    if not html:
+        return ""
+    import re
+    s = html
+    # Remove comments, script/style/noscript blocks.
+    s = re.sub(r"(?is)<!--.*?-->", " ", s)
+    s = re.sub(r"(?is)<(script|style|noscript|head)\b[^>]*>.*?</\1>", " ", s)
+    # Line breaks for common block/line tags.
+    s = re.sub(r"(?i)<br\s*/?>", "\n", s)
+    s = re.sub(r"(?i)</(p|div|li|tr|td|th|h[1-6]|table|section|article|header|footer|pre|blockquote)>", "\n", s)
+    s = re.sub(r"(?i)<(p|div|li|tr|td|th|h[1-6]|table|section|article|header|footer|pre|blockquote)\b[^>]*>", "\n", s)
+    # Drop all remaining tags.
+    s = re.sub(r"(?s)<[^>]+>", " ", s)
+    # Decode a small set of common entities.
+    replacements = {
+        "&nbsp;": " ",
+        "&amp;": "&",
+        "&lt;": "<",
+        "&gt;": ">",
+        "&quot;": '"',
+        "&#39;": "'",
+        "&apos;": "'",
+    }
+    for k, v in replacements.items():
+        s = s.replace(k, v)
+    # Numeric entities.
+    def _num_ent(m: re.Match[str]) -> str:
+        try:
+            val = int(m.group(2), 16) if m.group(1) else int(m.group(2))
+            if 0 <= val <= 0x10FFFF:
+                return chr(val)
+        except Exception:
+            pass
+        return " "
+    s = re.sub(r"&#(x)?([0-9a-fA-F]+);", _num_ent, s)
+    # Collapse whitespace.
+    s = s.replace("\r", "\n")
+    s = re.sub(r"[ \t\f\v]+", " ", s)
+    s = re.sub(r"\n\s*\n+", "\n", s)
+    return s.strip()
+
+
+def extract_text_from_payload(payload: dict[str, Any]) -> str:
+    """Extract plain text from a Gmail message payload.
+
+    Prefers text/plain parts; also extracts text/html as fallback/additional text.
+    Never renders HTML or loads remote content.
+    """
+    if not isinstance(payload, dict):
+        return ""
+
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+
+    def walk(part: dict[str, Any]) -> None:
+        if not isinstance(part, dict):
+            return
+        mime = (part.get("mimeType") or "").lower()
+        body = part.get("body") or {}
+        data = body.get("data")
+        if isinstance(data, str) and data:
+            if mime == "text/plain":
+                plain_parts.append(decode_base64url(data))
+            elif mime == "text/html":
+                html_parts.append(_strip_html_to_text(decode_base64url(data)))
+        for child in part.get("parts") or []:
+            if isinstance(child, dict):
+                walk(child)
+
+    walk(payload)
+    plain_text = "\n".join(p for p in plain_parts if p.strip())
+    html_text = "\n".join(h for h in html_parts if h.strip())
+    # Include both: some messages put the code only in the HTML alternative.
+    if plain_text and html_text:
+        return plain_text + "\n" + html_text
+    if plain_text:
+        return plain_text
+    if html_text:
+        return html_text
+    # Single-part non-text or unknown: try body.data as plain text.
+    body = payload.get("body") or {}
+    data = body.get("data")
+    if isinstance(data, str) and data:
+        text = decode_base64url(data)
+        # If it looks like HTML, strip it.
+        if "<" in text and ">" in text:
+            return _strip_html_to_text(text)
+        return text
+    return ""
+
+
+def get_message_full(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, Any] | None:
+    """Fetch a full message (for code extraction). Returns headers + extracted plain text."""
+    try:
+        resp = gmail_get_valid("GET", f"/messages/{urllib.parse.quote(msg_id, safe='')}", cfg, email,
+                               params={"format": "full",
+                                       "fields": "id,threadId,historyId,internalDate,labelIds,snippet,payload"})
+    except ApiError as e:
+        if e.status == 404:
+            return None
+        raise
+    payload = resp.get("payload") or {}
+    headers = _header_map(payload)
+    body_text = extract_text_from_payload(payload)
+    return {
+        "id": resp.get("id", msg_id),
+        "threadId": resp.get("threadId", ""),
+        "from": headers.get("from", ""),
+        "subject": headers.get("subject", ""),
+        "date": headers.get("date", ""),
+        "snippet": resp.get("snippet", "") or "",
+        "bodyText": body_text,
+    }
+
+
+def codes_for_message(cfg: dict[str, Any], email: str, msg_id: str) -> list[str]:
+    msg = get_message_full(cfg, email, msg_id)
+    if not msg:
+        return []
+    haystack = (msg.get("subject") or "") + "\n" + (msg.get("bodyText") or "")
+    # Fallback to snippet only if body extraction yielded nothing at all.
+    if not (msg.get("bodyText") or "").strip():
+        haystack = (msg.get("subject") or "") + "\n" + (msg.get("snippet") or "")
+    return extract_code_candidates(haystack)
+
+
+def code_action_from_codes(codes: list[str]) -> str:
+    if len(codes) == 1:
+        return "copy"
+    if len(codes) > 1:
+        return "choose"
+    return "mark_read"
+
+
+def code_action_for_message(cfg: dict[str, Any], email: str, msg_id: str) -> str:
+    """Return 'copy', 'choose', or 'mark_read' for a message. On failure, raises."""
+    return code_action_from_codes(codes_for_message(cfg, email, msg_id))
 
 
 def fetch_messages(cfg: dict[str, Any], email: str, ids: list[str]) -> list[dict[str, Any]]:
@@ -374,6 +534,26 @@ def normalize_gmail_email(profile: dict[str, Any], fallback: str) -> str:
 
 def get_profile(cfg: dict[str, Any], email: str) -> dict[str, Any]:
     return gmail_get_valid("GET", "/profile", cfg, email, params={"fields": "emailAddress,historyId,messagesTotal,threadsTotal"})
+
+
+def mark_all_read_for_all_accounts_standalone(cfg: dict[str, Any]) -> dict[str, str]:
+    """Mark all matching unread as read for all configured accounts.
+
+    Used by notify-click. Does not mutate daemon runtime/state files.
+    """
+    errors: dict[str, str] = {}
+    for email in configured_account_emails(cfg):
+        try:
+            ids = list_message_ids(cfg, email, limit=None)
+            if ids:
+                mark_messages_read(cfg, email, ids)
+        except ApiError as e:
+            errors[email] = f"API error {e.status}"
+        except NetworkError:
+            errors[email] = "Network error"
+        except Exception:
+            errors[email] = "Unexpected error"
+    return errors
 
 
 def parse_from_header(value: str) -> dict[str, str]:
@@ -667,6 +847,93 @@ def cmd_auth_list(args: argparse.Namespace) -> int:
     for a in accounts:
         print(a)
     return 0
+
+
+def cmd_notify_click(args: argparse.Namespace) -> int:
+    """Handle a notification click.
+
+    Important: this may run while the daemon is running. It must NOT overwrite the
+    daemon's state.json. It only performs Gmail API actions and local clipboard copy,
+    then emits desktop notifications for user feedback.
+    """
+    ensure_app_dir()
+    cfg = load_config()
+    email = args.account
+    msg_id = args.message_id
+    if not email or not msg_id:
+        _notify_error("Gmailer", "Missing notification target")
+        return 2
+
+    try:
+        codes = codes_for_message(cfg, email, msg_id)
+    except ApiError as e:
+        _notify_error("Gmailer", f"Could not fetch email ({e.status})")
+        return 1
+    except NetworkError:
+        _notify_error("Gmailer", "Could not fetch email (network error)")
+        return 1
+    except Exception:
+        _notify_error("Gmailer", "Could not fetch email")
+        return 1
+
+    action = code_action_from_codes(codes)
+
+    if action == "copy":
+        ok, err = copy_to_clipboard(codes[0])
+        if not ok:
+            _notify_error("Gmailer", "Could not copy code to clipboard")
+            return 1
+        _notify_info("Gmailer", "Verification code copied")
+        return 0
+
+    if action == "choose":
+        # Ask the panel to show the code picker for this specific message.
+        # The panel will fetch/copy via helper command and will not mark mail read.
+        try:
+            import subprocess
+            subprocess_args = [
+                "omarchy-shell", "shell", "summon", "shafayet.gmailer",
+                json.dumps({"action": "choose_code", "account": email, "id": msg_id}, ensure_ascii=False),
+            ]
+            subprocess.Popen(subprocess_args)
+        except Exception:
+            _notify_error("Gmailer", "Could not open Gmailer panel")
+            return 1
+        return 0
+
+    # no code -> mark all unread (all accounts) read, same filter as existing mark-all-read.
+    errors = mark_all_read_for_all_accounts_standalone(cfg)
+    if errors:
+        _notify_error("Gmailer", "Could not mark all mail as read")
+        return 1
+    _notify_info("Gmailer", "Marked all unread mail as read")
+    return 0
+
+
+def _notify_send(summary: str, body: str, *, urgency: str = "normal") -> None:
+    # Never pass email content here; callers pass fixed strings.
+    try:
+        import subprocess
+        icon = str(Path(__file__).resolve().parent / "gmail-icon.svg")
+        cmd = [
+            "omarchy-notification-send",
+            "--app-name", "Gmailer",
+            "-i", icon,
+            "-u", urgency,
+            summary,
+            body,
+        ]
+        subprocess.Popen(cmd)
+    except Exception:
+        pass
+
+
+def _notify_info(summary: str, body: str) -> None:
+    _notify_send(summary, body, urgency="normal")
+
+
+def _notify_error(summary: str, body: str) -> None:
+    _notify_send(summary, body, urgency="critical")
 
 
 class AccountRuntime:
@@ -1059,9 +1326,16 @@ def daemon_loop() -> int:
             for m in new_msgs:
                 mid = m.get("id")
                 if isinstance(mid, str) and mid:
+                    click_action = "mark_read"
+                    try:
+                        click_action = code_action_for_message(cfg, email, mid)
+                    except Exception:
+                        click_action = "mark_read"
+                    m_out = dict(m)
+                    m_out["clickAction"] = click_action
                     mark_notified(st, email, mid)
                     persist_account_runtime(st, rt)
-                    emit({"type": "new_mail", "account": email, "message": m})
+                    emit({"type": "new_mail", "account": email, "message": m_out})
         if changed_any:
             save_state(st)
             emit(build_state_payload(runtimes))
@@ -1162,6 +1436,23 @@ def daemon_loop() -> int:
                         text = cmd.get("text") if isinstance(cmd.get("text"), str) else ""
                         candidates = extract_code_candidates(text)
                         emit({"type": "code_candidates", "candidates": candidates})
+                    elif action == "get_code_candidates":
+                        # Return code candidates for a specific message (reads full message body).
+                        email = cmd.get("account")
+                        msg_id = cmd.get("id")
+                        request_id = cmd.get("requestId")
+                        if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
+                            try:
+                                candidates = codes_for_message(cfg, email, msg_id)
+                                emit({"type": "code_candidates", "account": email, "id": msg_id, "requestId": request_id, "candidates": candidates})
+                            except ApiError as e:
+                                emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": format_api_error(e)})
+                            except NetworkError:
+                                emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Network error"})
+                            except Exception:
+                                emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Unexpected error"})
+                        else:
+                            emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "unknown account or message"})
                     else:
                         emit({"type": "error", "message": "unknown command"})
         else:
@@ -1194,6 +1485,11 @@ def main(argv: list[str]) -> int:
 
     run = sub.add_parser("run", help="Run daemon (JSONL stdio)")
     run.set_defaults(func=lambda _a: daemon_loop())
+
+    notify_click = sub.add_parser("notify-click", help="Handle notification click (internal)")
+    notify_click.add_argument("account")
+    notify_click.add_argument("message_id")
+    notify_click.set_defaults(func=cmd_notify_click)
 
     args = parser.parse_args(argv)
     if hasattr(args, "func"):

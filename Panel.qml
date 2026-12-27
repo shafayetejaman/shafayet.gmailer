@@ -29,6 +29,10 @@ Item {
   property bool codePickerOpen: false
   property int codePickerIndex: 0
 
+  property string pendingCodeRequestId: ""
+  property string pendingCodeAccount: ""
+  property string pendingCodeMessageId: ""
+
   function open(payloadJson) {
     root.opened = true
     root.previewMode = false
@@ -39,6 +43,17 @@ Item {
     rebuildMessages(true)
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
     if (service && service.open) service.open(payloadJson || "{}")
+
+    var payload = ({})
+    try { payload = JSON.parse(payloadJson || "{}") } catch (e) { payload = ({}) }
+    if (payload && payload.action === "choose_code" && payload.account && payload.id) {
+      var idx = Model.findIndexById(root.messages, String(payload.account), String(payload.id))
+      if (idx >= 0) {
+        root.selectedIndex = idx
+        listView.positionViewAtIndex(idx, ListView.Contain)
+      }
+      openCodePickerFor(String(payload.account), String(payload.id))
+    }
   }
 
   function close() {
@@ -135,23 +150,24 @@ Item {
     statusTimer.restart()
   }
 
+  function openCodePickerFor(account, messageId) {
+    if (!service || !account || !messageId) return
+    root.pendingCodeAccount = String(account)
+    root.pendingCodeMessageId = String(messageId)
+    root.pendingCodeRequestId = String(Date.now()) + "-" + Math.random().toString(16).slice(2)
+    root.statusLine = strings.t("status.loadingCode")
+    statusTimer.restart()
+    if (!service.requestCodeCandidates(account, messageId, root.pendingCodeRequestId)) {
+      root.pendingCodeRequestId = ""
+      root.statusLine = strings.t("status.codeLoadFailed")
+      statusTimer.restart()
+    }
+  }
+
   function copyCodeFromSelection() {
     var msg = currentMessage()
     if (!msg) return
-    var haystack = (msg.subject || "") + "\n" + (msg.snippet || "")
-    var codes = Model.extractCodeCandidates(haystack)
-    if (!codes || codes.length === 0) {
-      root.statusLine = strings.t("status.noCode")
-      statusTimer.restart()
-      return
-    }
-    if (codes.length === 1) {
-      copyCode(codes[0])
-      return
-    }
-    root.codeChoices = codes
-    root.codePickerIndex = 0
-    root.codePickerOpen = true
+    openCodePickerFor(msg.account, msg.id)
   }
 
   function copyCode(code) {
@@ -195,6 +211,31 @@ Item {
         root.statusLine = service.statusMessage
         statusTimer.restart()
       }
+    }
+    function onCodeCandidates(account, messageId, candidates, requestId) {
+      if (requestId !== "" && requestId !== root.pendingCodeRequestId) return
+      if (account !== root.pendingCodeAccount || messageId !== root.pendingCodeMessageId) return
+      root.pendingCodeRequestId = ""
+      var codes = Array.isArray(candidates) ? candidates : []
+      if (codes.length === 0) {
+        root.statusLine = strings.t("status.noCode")
+        statusTimer.restart()
+        return
+      }
+      if (codes.length === 1) {
+        copyCode(String(codes[0]))
+        return
+      }
+      root.codeChoices = codes
+      root.codePickerIndex = 0
+      root.codePickerOpen = true
+    }
+    function onCodeCandidatesError(account, messageId, message, requestId) {
+      if (requestId !== "" && requestId !== root.pendingCodeRequestId) return
+      if (account !== root.pendingCodeAccount || messageId !== root.pendingCodeMessageId) return
+      root.pendingCodeRequestId = ""
+      root.statusLine = message && message !== "" ? message : strings.t("status.codeLoadFailed")
+      statusTimer.restart()
     }
   }
 

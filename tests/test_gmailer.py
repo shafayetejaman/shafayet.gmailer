@@ -17,11 +17,29 @@ class FakeApi:
     def __init__(self):
         self.profile_history = "100"
         self.messages = {
-            "m1": {"id": "m1", "threadId": "t1", "historyId": "90", "internalDate": "1000", "snippet": "Your code is 123456", "labelIds": ["INBOX", "UNREAD"], "payload": {"headers": [{"name": "From", "value": "Service <noreply@example.com>"}, {"name": "Subject", "value": "Your verification code"}, {"name": "Date", "value": "Sat, 27 Dec 2026 10:00:00 +0000"}]}},
-            "m2": {"id": "m2", "threadId": "t2", "historyId": "95", "internalDate": "2000", "snippet": "No code here", "labelIds": ["INBOX", "UNREAD"], "payload": {"headers": [{"name": "From", "value": "Friend <f@example.com>"}, {"name": "Subject", "value": "Hello"}, {"name": "Date", "value": "Sat, 27 Dec 2026 11:00:00 +0000"}]}},
+            "m1": {
+                "id": "m1", "threadId": "t1", "historyId": "90", "internalDate": "1000",
+                "snippet": "Your code is 123456", "labelIds": ["INBOX", "UNREAD"],
+                "payload": {"headers": [
+                    {"name": "From", "value": "Service <noreply@example.com>"},
+                    {"name": "Subject", "value": "Your verification code"},
+                    {"name": "Date", "value": "Sat, 27 Dec 2026 10:00:00 +0000"},
+                ]},
+            },
+            "m2": {
+                "id": "m2", "threadId": "t2", "historyId": "95", "internalDate": "2000",
+                "snippet": "No code here", "labelIds": ["INBOX", "UNREAD"],
+                "payload": {"headers": [
+                    {"name": "From", "value": "Friend <f@example.com>"},
+                    {"name": "Subject", "value": "Hello"},
+                    {"name": "Date", "value": "Sat, 27 Dec 2026 11:00:00 +0000"},
+                ]},
+            },
         }
         self.list_ids = ["m2", "m1"]
         self.history_calls = []
+        self.modified = []
+        self.batch_modified = []
 
     def handler(self, method, path, cfg, email, params=None, data=None):
         params = params or {}
@@ -35,13 +53,27 @@ class FakeApi:
             mid = path.split("/")[-1]
             if mid not in self.messages:
                 raise gmailer.ApiError(404, "not found")
-            return self.messages[mid]
+            msg = self.messages[mid]
+            if params.get("format") == "metadata":
+                return {
+                    "id": msg["id"], "threadId": msg.get("threadId", ""), "historyId": msg.get("historyId", ""),
+                    "internalDate": msg.get("internalDate", ""), "labelIds": msg.get("labelIds", []),
+                    "snippet": msg.get("snippet", ""), "payload": {"headers": msg.get("payload", {}).get("headers", [])},
+                }
+            # full
+            return {
+                "id": msg["id"], "threadId": msg.get("threadId", ""), "historyId": msg.get("historyId", ""),
+                "internalDate": msg.get("internalDate", ""), "labelIds": msg.get("labelIds", []),
+                "snippet": msg.get("snippet", ""), "payload": msg.get("payload", {}),
+            }
         if method == "GET" and path == "/history":
             self.history_calls.append(params.get("startHistoryId"))
             return {"historyId": self.profile_history, "history": []}
         if method == "POST" and path.endswith("/modify"):
+            self.modified.append((path, data))
             return {}
         if method == "POST" and path == "/messages/batchModify":
+            self.batch_modified.append(data)
             return {}
         raise AssertionError((method, path, params, data))
 
@@ -52,10 +84,12 @@ class GmailerTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         os.environ["HOME"] = self.tmp.name
         # patch app dir paths
-        gmailer.APP_DIR = Path(self.tmp.name) / ".config" / "gmailer"
-        gmailer.CONFIG_PATH = gmailer.APP_DIR / "config.json"
-        gmailer.STATE_PATH = gmailer.APP_DIR / "state.json"
-        gmailer.TOKENS_DIR = gmailer.APP_DIR / "tokens"
+        gmailer.SENSITIVE_DIR = Path(self.tmp.name) / ".ssh" / "omarchy" / "gmailer"
+        gmailer.STATE_DIR = Path(self.tmp.name) / ".local" / "state" / "omarchy" / "gmailer"
+        gmailer.APP_DIR = gmailer.SENSITIVE_DIR  # backward compat in tests if referenced
+        gmailer.CONFIG_PATH = gmailer.SENSITIVE_DIR / "config.json"
+        gmailer.TOKENS_DIR = gmailer.SENSITIVE_DIR / "tokens"
+        gmailer.STATE_PATH = gmailer.STATE_DIR / "state.json"
         gmailer.ensure_app_dir()
 
     def test_extract_code_candidates_basic_and_ignores(self):
@@ -75,7 +109,7 @@ class GmailerTests(unittest.TestCase):
     def test_markup_shaped_input_is_not_interpreted(self):
         # The helper only extracts plain text; markup-looking content should not crash and should not produce weird output.
         text = '<img src="https://evil.example/tracker.png"> Your verification code is <b>445566</b>'
-        self.assertEqual(gmailer.extract_code_candidates(text), ["445566"])
+        self.assertEqual(gmailer.extract_code_candidates(gmailer._strip_html_to_text(text)), ["445566"])
         msg = {
             "id": "m3", "threadId": "t3", "historyId": "100", "internalDate": "3000",
             "snippet": '<img src=x onerror=alert(1)> code 778899',
@@ -84,6 +118,183 @@ class GmailerTests(unittest.TestCase):
         }
         # normalize-like path in fetch_messages handles it as plain data
         self.assertEqual(msg["snippet"], '<img src=x onerror=alert(1)> code 778899')
+
+    def test_strip_html_to_text_removes_tags_and_scripts(self):
+        html = '<html><head><style>.x{color:red}</style></head><body>Hi<script>alert(1)</script><p>Your verification code is <b>123456</b>.</p><img src="https://evil.example/t.png"></body></html>'
+        text = gmailer._strip_html_to_text(html)
+        self.assertIn("Your verification code is 123456", text)
+        self.assertNotIn("script", text.lower())
+        self.assertNotIn("evil.example", text)
+        self.assertNotIn("<", text)
+
+    def test_code_action_one_code(self):
+        fake = FakeApi()
+        fake.messages["m1"]["payload"]["body"] = {"data": gmailer.b64url(b"Your verification code is 123456")}
+        fake.messages["m1"]["payload"]["mimeType"] = "text/plain"
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        self.assertEqual(gmailer.code_action_for_message(cfg, "a@example.com", "m1"), "copy")
+        self.assertEqual(gmailer.codes_for_message(cfg, "a@example.com", "m1"), ["123456"])
+
+    def test_code_action_no_code(self):
+        fake = FakeApi()
+        fake.messages["m2"]["payload"]["body"] = {"data": gmailer.b64url(b"Just saying hi")}
+        fake.messages["m2"]["payload"]["mimeType"] = "text/plain"
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        self.assertEqual(gmailer.code_action_for_message(cfg, "a@example.com", "m2"), "mark_read")
+        self.assertEqual(gmailer.codes_for_message(cfg, "a@example.com", "m2"), [])
+
+    def test_code_action_several_codes(self):
+        fake = FakeApi()
+        fake.messages["m3"] = {
+            "id": "m3", "threadId": "t3", "historyId": "100", "internalDate": "3000",
+            "snippet": "codes", "labelIds": ["INBOX", "UNREAD"],
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    {"name": "From", "value": "Svc <s@example.com>"},
+                    {"name": "Subject", "value": "Codes"},
+                    {"name": "Date", "value": "now"},
+                ],
+                "body": {"data": gmailer.b64url(b"Your verification code is 123456. Backup code: 654321.")},
+            },
+        }
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        self.assertEqual(gmailer.code_action_for_message(cfg, "a@example.com", "m3"), "choose")
+        self.assertEqual(gmailer.codes_for_message(cfg, "a@example.com", "m3"), ["123456", "654321"])
+
+    def test_code_only_in_body_not_snippet(self):
+        fake = FakeApi()
+        fake.messages["m4"] = {
+            "id": "m4", "threadId": "t4", "historyId": "100", "internalDate": "3000",
+            "snippet": "Open to view your message", "labelIds": ["INBOX", "UNREAD"],
+            "payload": {
+                "mimeType": "multipart/alternative",
+                "headers": [
+                    {"name": "From", "value": "Svc <s@example.com>"},
+                    {"name": "Subject", "value": "Your sign-in"},
+                    {"name": "Date", "value": "now"},
+                ],
+                "parts": [
+                    {"mimeType": "text/plain", "body": {"data": gmailer.b64url(b"Hello")}},
+                    {"mimeType": "text/html", "body": {"data": gmailer.b64url(b"<html><body><p>Use this verification code:</p><h2>445566</h2></body></html>")}},
+                ],
+            },
+        }
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        self.assertEqual(gmailer.codes_for_message(cfg, "a@example.com", "m4"), ["445566"])
+        self.assertEqual(gmailer.code_action_for_message(cfg, "a@example.com", "m4"), "copy")
+
+    def test_fetch_failure_does_not_mark_read(self):
+        fake = FakeApi()
+        # make full fetch fail
+        def handler(method, path, cfg, email, params=None, data=None):
+            if method == "GET" and path.startswith("/messages/m1") and (params or {}).get("format") == "full":
+                raise gmailer.ApiError(500, "boom")
+            return fake.handler(method, path, cfg, email, params, data)
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = handler
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        gmailer.save_config(cfg)
+        # pre-existing state file that must not be overwritten
+        state_before = {"accounts": {"a@example.com": {"seeded": True, "historyId": "h", "knownIds": ["m1"]}}}
+        gmailer.save_state(state_before)
+        notified = []
+        orig_notify = gmailer._notify_error
+        gmailer._notify_error = lambda s, b: notified.append((s, b))
+        self.addCleanup(setattr, gmailer, "_notify_error", orig_notify)
+        rc = gmailer.cmd_notify_click(type("A", (), {"account": "a@example.com", "message_id": "m1"})())
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(fake.batch_modified, [])
+        self.assertEqual(fake.modified, [])
+        # state unchanged
+        self.assertEqual(gmailer.load_state(), state_before)
+        self.assertTrue(any("Could not fetch email" in b for _, b in notified))
+
+    def test_notify_click_no_code_marks_all_read_without_overwriting_state(self):
+        fake = FakeApi()
+        fake.messages["m2"]["payload"]["mimeType"] = "text/plain"
+        fake.messages["m2"]["payload"]["body"] = {"data": gmailer.b64url(b"Just hi")}
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        gmailer.save_config(cfg)
+        state_before = {"accounts": {"a@example.com": {"seeded": True, "historyId": "keep", "knownIds": ["m2"]}}}
+        gmailer.save_state(state_before)
+        infos = []
+        gmailer._notify_info = lambda s, b: infos.append((s, b))
+        self.addCleanup(lambda: setattr(gmailer, "_notify_info", lambda *a, **k: None))
+        rc = gmailer.cmd_notify_click(type("A", (), {"account": "a@example.com", "message_id": "m2"})())
+        self.assertEqual(rc, 0)
+        self.assertTrue(fake.batch_modified)
+        self.assertEqual(fake.batch_modified[0]["removeLabelIds"], ["UNREAD"])
+        self.assertIn("m2", fake.batch_modified[0]["ids"])
+        # must not overwrite helper/daemon state file
+        self.assertEqual(gmailer.load_state(), state_before)
+        self.assertTrue(any("Marked all unread" in b for _, b in infos))
+
+    def test_notify_click_one_code_copies_without_marking_read(self):
+        fake = FakeApi()
+        fake.messages["m1"]["payload"]["mimeType"] = "text/plain"
+        fake.messages["m1"]["payload"]["body"] = {"data": gmailer.b64url(b"Your verification code is 123456")}
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        gmailer.save_config(cfg)
+        state_before = {"accounts": {"a@example.com": {"seeded": True, "historyId": "keep"}}}
+        gmailer.save_state(state_before)
+        copied = {}
+        orig_copy = gmailer.copy_to_clipboard
+        def fake_copy(text):
+            copied["text"] = text
+            return True, ""
+        gmailer.copy_to_clipboard = fake_copy
+        self.addCleanup(setattr, gmailer, "copy_to_clipboard", orig_copy)
+        infos = []
+        gmailer._notify_info = lambda s, b: infos.append((s, b))
+        self.addCleanup(lambda: setattr(gmailer, "_notify_info", lambda *a, **k: None))
+        rc = gmailer.cmd_notify_click(type("A", (), {"account": "a@example.com", "message_id": "m1"})())
+        self.assertEqual(rc, 0)
+        self.assertEqual(copied.get("text"), "123456")
+        self.assertEqual(fake.batch_modified, [])
+        self.assertEqual(fake.modified, [])
+        self.assertEqual(gmailer.load_state(), state_before)
+
+    def test_markup_shaped_input_does_not_break_code_extraction(self):
+        fake = FakeApi()
+        fake.messages["m5"] = {
+            "id": "m5", "threadId": "t5", "historyId": "100", "internalDate": "3000",
+            "snippet": "<b>code 121212</b>", "labelIds": ["INBOX", "UNREAD"],
+            "payload": {
+                "mimeType": "text/html",
+                "headers": [
+                    {"name": "From", "value": "Evil <e@example.com>"},
+                    {"name": "Subject", "value": "<img src=x onerror=alert(1)> Verify"},
+                    {"name": "Date", "value": "now"},
+                ],
+                "body": {"data": gmailer.b64url(b'<html><body><img src="https://evil.example/t.png"><p>Your verification code is <b>121212</b></p></body></html>')},
+            },
+        }
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        self.assertEqual(gmailer.codes_for_message(cfg, "a@example.com", "m5"), ["121212"])
+        self.assertEqual(gmailer.code_action_for_message(cfg, "a@example.com", "m5"), "copy")
 
     def test_history_sync_first_run_no_notifications(self):
         fake = FakeApi()

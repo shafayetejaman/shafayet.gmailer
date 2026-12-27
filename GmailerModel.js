@@ -8,6 +8,17 @@ function safeText(value) {
   return s;
 }
 
+function neutralText(value) {
+  var s = safeText(value);
+  // Notifications can render a safe subset of markup, so strip markup-shaped
+  // content before it reaches them; email content is untrusted.
+  s = s.replace(/<[^>]*>/g, " ");
+  s = s.replace(/<[^>]*$/g, " ");
+  s = s.replace(/[<>]/g, " ");
+  s = s.replace(/&(?:[a-z][a-z0-9]*|#[0-9]+|#x[0-9a-f]+);/gi, " ");
+  return s.replace(/[ \t]+/g, " ").trim();
+}
+
 function senderName(fromValue) {
   var v = safeText(fromValue).trim();
   if (!v) return "Unknown sender";
@@ -100,70 +111,4 @@ function findIndexById(messages, account, id) {
     if (messages[i].account === account && messages[i].id === id) return i;
   }
   return -1;
-}
-
-function extractCodeCandidates(text) {
-  var src = safeText(text);
-  if (!src) return [];
-  var lowered = src.toLowerCase();
-  var keywords = ["code", "otp", "verification", "passcode", "one-time", "one time", "security code", "login code"];
-  var hasKeyword = false;
-  for (var k = 0; k < keywords.length; k++) {
-    if (lowered.indexOf(keywords[k]) >= 0) { hasKeyword = true; break; }
-  }
-  if (!hasKeyword) return [];
-
-  var re = /(^|[^\d$+])(\d{4}[- ]\d{4}|\d{3}[- ]\d{3}|\d{2}[- ]\d{4}|\d{4}[- ]\d{2}|\d{3}[- ]\d{2}|\d{2}[- ]\d{3}|\d{4,8})(?![\d%])/g;
-  var out = [];
-  var seen = {};
-  var m;
-  while ((m = re.exec(src)) !== null) {
-    var raw = m[2];
-    var digits = raw.replace(/[- ]/g, "");
-    if (digits.length < 4 || digits.length > 8) continue;
-    var start = m.index + m[1].length;
-    var end = start + raw.length;
-    var before = src.substring(Math.max(0, start - 24), start);
-    var after = src.substring(end, Math.min(src.length, end + 24));
-    var context = (before + " " + after).toLowerCase();
-
-    if (before.slice(-1) === "$" || before.slice(-1) === "€" || before.slice(-1) === "£") continue;
-    if (after.slice(0, 1) === "%") continue;
-    if (before.slice(-1) === "." || before.slice(-1) === ",") continue;
-
-    var phoneMarkers = ["tel", "phone", "call", "+", "fax"];
-    var phoneLike = false;
-    for (var p = 0; p < phoneMarkers.length; p++) {
-      if (context.indexOf(phoneMarkers[p]) >= 0) { phoneLike = true; break; }
-    }
-    if (phoneLike) continue;
-
-    if (digits.length === 4) {
-      var year = Number(digits);
-      if (year >= 1900 && year <= 2099) {
-        var near = (src.substring(Math.max(0, start - 16), start) + " " + src.substring(end, Math.min(src.length, end + 16))).toLowerCase();
-        if (!/(\b(code|otp|pin|passcode|verification|is)\b|:)/.test(near)) continue;
-        var beforeLower = src.substring(Math.max(0, start - 20), start).toLowerCase();
-        if (/(\b(in|since|year|copyright)\b\s*|©\s*)$/.test(beforeLower)) continue;
-      }
-    }
-
-    // proximity to keywords
-    var nearest = 99999;
-    for (var ki = 0; ki < keywords.length; ki++) {
-      var pos = lowered.indexOf(keywords[ki]);
-      while (pos >= 0) {
-        var dist = Math.min(Math.abs(start - pos), Math.abs(pos - end));
-        if (dist < nearest) nearest = dist;
-        pos = lowered.indexOf(keywords[ki], pos + 1);
-      }
-    }
-    if (nearest > 120) continue;
-
-    if (!seen[digits]) {
-      seen[digits] = true;
-      out.push(digits);
-    }
-  }
-  return out;
 }

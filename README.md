@@ -12,9 +12,15 @@
 - `o` opens the selected message in Gmail (correct account) and then marks **all matching unread mail in all accounts** as read
 - `m` marks only the selected message as read
 - `A` marks all matching unread mail in all accounts as read
-- One desktop notification per genuinely new email (default sound). No backlog notifications on first run or when adding an account, and no repeats after restart.
+- One desktop notification per genuinely new email (default sound), with a Gmail icon and a click action. No backlog notifications on first run or when adding an account, and no repeats after restart.
+- Notification click actions:
+  - **One code found**: copies it with `wl-copy` and leaves read state unchanged
+  - **No code found**: marks all matching unread mail in all accounts as read (same query as "mark all read")
+  - **Several codes found**: opens the panel on that email with the code picker showing
+  - If fetching the email or copying fails, nothing is marked read and an error notification is shown
+  - The notification tells you what a click will do ("Click to copy code", "Click to choose a code", or "Click to mark all read") and never displays the code
 - Optional voice notifications (off by default) announce **sender only** (never subject/body/codes)
-- `y` copies a detected verification code (digits only) to clipboard via `wl-copy`
+- `y` copies a detected verification code (digits only) to clipboard via `wl-copy`, using the same detector as notifications
 
 ## Files
 
@@ -23,10 +29,12 @@ Plugin folder (`~/.config/omarchy/plugins/shafayet.gmailer/`):
 - `manifest.json` – plugin manifest (`panel` + `service`)
 - `Service.qml` – background polling/process bridge/notifications
 - `Panel.qml` – keyboard-driven window
-- `GmailerModel.js` – small UI/code-detection helpers
-- `gmailer.py` – stdlib-only OAuth/Gmail helper (JSONL over stdin/stdout)
+- `GmailerModel.js` – small UI/text-neutralization helpers
+- `gmailer.py` – stdlib-only OAuth/Gmail helper (JSONL over stdin/stdout, plus `notify-click`)
+- `gmail-icon.svg` – Gmail icon used for notifications
 - `i18n/en.json` – UI strings
 - `tests/test_gmailer.py` – unit tests
+- `.gitignore` – keeps `__pycache__/` and Python bytecode out of git
 
 Runtime state (outside plugin folder, never committed):
 
@@ -153,7 +161,9 @@ Notes:
 
 ## Notifications / sound / voice
 
-- Default: desktop notification + sound for each newly detected unread email.
+- Default: desktop notification (via `omarchy-notification-send`, Gmail icon) + sound for each newly detected unread email.
+- Clicking a notification runs `gmailer.py notify-click <account> <message-id>` through the notification's `--exec` argv (no shell, no code or email content passed). It inspects the subject and the **full** message body (plain-text and HTML parts are converted to plain text; HTML is never rendered and remote content is never loaded) using the same code detector as the panel's `y` key.
+- `notify-click` never writes the helper's `state.json`; the background helper picks up any read changes on its next poll.
 - No notifications for the initial backlog on first run or right after adding an account.
 - No repeat notifications for already-seen messages after restart.
 - Voice is **off by default** and announces sender only (never subject/body/codes).
@@ -176,8 +186,10 @@ Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mo
 - Email content is treated as untrusted:
   - QML renders message text with `textFormat: Text.PlainText`
   - no HTML rendering, no remote image loading
-  - notification text is neutralized before sending
-- No email data is passed through a shell command. External commands use argument arrays (`wl-copy`, `xdg-open`, `spd-say`, `canberra-gtk-play`).
+  - notification text is neutralized (markup-shaped content stripped) before sending
+  - notification codes are never shown in the notification body
+- No email data is passed through a shell command. External commands use argument arrays (`wl-copy`, `xdg-open`, `spd-say`, `canberra-gtk-play`, `omarchy-notification-send`, `python3 … notify-click`).
+- The helper never logs tokens, message bodies, or verification codes.
 
 ## Troubleshooting
 

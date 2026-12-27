@@ -17,5 +17,7 @@
   "status.noService": "Service unavailable.",
   "status.noAccounts": "No configured accounts.",
   "status.allAccounts": "All accounts",
-  "codePicker.title": "Copy code"
+  "codePicker.title": "Copy code",
+  "status.loadingCode": "Reading message for code…",
+  "status.codeLoadFailed": "Could not read message."
 }
