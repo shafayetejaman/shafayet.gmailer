@@ -1416,15 +1416,20 @@ def get_message_full(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, 
     }
 
 
-def codes_for_message(cfg: dict[str, Any], email: str, msg_id: str) -> list[str]:
+def codes_and_full_message(cfg: dict[str, Any], email: str, msg_id: str) -> tuple[list[str], dict[str, Any] | None]:
     msg = get_message_full(cfg, email, msg_id)
     if not msg:
-        return []
+        return [], None
     haystack = (msg.get("subject") or "") + "\n" + (msg.get("bodyText") or "")
     # Fallback to snippet only if body extraction yielded nothing at all.
     if not (msg.get("bodyText") or "").strip():
         haystack = (msg.get("subject") or "") + "\n" + (msg.get("snippet") or "")
-    return extract_code_candidates(haystack)
+    return extract_code_candidates(haystack), msg
+
+
+def codes_for_message(cfg: dict[str, Any], email: str, msg_id: str) -> list[str]:
+    codes, _ = codes_and_full_message(cfg, email, msg_id)
+    return codes
 
 
 def code_action_from_codes(codes: list[str]) -> str:
@@ -2262,9 +2267,10 @@ def sync_one_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntime
     if rt.backoff_until and now < rt.backoff_until:
         return []
     try:
-        # Always reconcile the unread ID list (source of truth) so messages
-        # marked unread/read in Gmail show up/disappear within the next poll.
-        new_msgs = full_sync_account(cfg, st, rt)
+        # Incremental history sync; falls back to full sync when history is
+        # missing or expired. Avoids re-fetching metadata for every unread
+        # message on every 10s poll, which wastes quota and delays previews.
+        new_msgs = history_sync_account(cfg, st, rt)
         rt.status = "ok"
         rt.error = ""
         rt.backoff_until = 0
@@ -2335,6 +2341,14 @@ def daemon_loop() -> int:
 
     # In-memory only: fetched preview bodies, never written to state or logged.
     body_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    body_inflight: dict[tuple[str, str], list[Any]] = {}
+
+    def cache_full_message(email: str, msg_id: str, msg: dict[str, Any]) -> None:
+        ck = (email, msg_id)
+        if ck not in body_cache:
+            if len(body_cache) >= 60:
+                body_cache.pop(next(iter(body_cache)))
+            body_cache[ck] = msg
 
     emit({"type": "ready", "accounts": list(runtimes.keys())})
     emit(build_state_payload(runtimes))
@@ -2376,7 +2390,12 @@ def daemon_loop() -> int:
                 if isinstance(mid, str) and mid:
                     click_action = "mark_read"
                     try:
-                        click_action = code_action_for_message(cfg, email, mid)
+                        codes, full = codes_and_full_message(cfg, email, mid)
+                        click_action = code_action_from_codes(codes)
+                        # Reuse this fetch for the auto-preview instead of
+                        # calling Gmail a second time for the same message.
+                        if full is not None:
+                            cache_full_message(email, mid, full)
                     except Exception:
                         click_action = "mark_read"
                     m_out = dict(m)
@@ -2510,40 +2529,43 @@ def daemon_loop() -> int:
                             emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "unknown account or message"})
                     elif action == "get_message_body":
                         # Fetch (and cache) full message text for the Gmail-style preview.
-                        # Reading never changes labels/read state.
+                        # Reading never changes labels/read state. Coalesce duplicate
+                        # requests for the same message while one is in flight.
                         email = cmd.get("account")
                         msg_id = cmd.get("id")
                         request_id = cmd.get("requestId")
                         if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
                             cache_key = (email, msg_id)
+                            if cache_key in body_inflight:
+                                body_inflight[cache_key].append(request_id)
+                                continue
                             msg = body_cache.get(cache_key)
                             if msg is None:
+                                body_inflight[cache_key] = [request_id]
+                                err = ""
                                 try:
                                     msg = get_message_full(cfg, email, msg_id)
+                                    if msg is None:
+                                        err = "Message not found"
                                 except ApiError as e:
-                                    emit({"type": "message_body_error", "account": email, "id": msg_id,
-                                          "requestId": request_id, "message": format_api_error(e)})
-                                    continue
+                                    err = format_api_error(e)
                                 except NetworkError:
-                                    emit({"type": "message_body_error", "account": email, "id": msg_id,
-                                          "requestId": request_id, "message": "Network error"})
-                                    continue
+                                    err = "Network error"
                                 except Exception:
-                                    emit({"type": "message_body_error", "account": email, "id": msg_id,
-                                          "requestId": request_id, "message": "Unexpected error"})
+                                    err = "Unexpected error"
+                                waiters = body_inflight.pop(cache_key, [request_id])
+                                if err:
+                                    for rid in waiters:
+                                        emit({"type": "message_body_error", "account": email, "id": msg_id,
+                                              "requestId": rid, "message": err})
                                     continue
-                                if msg is None:
-                                    emit({"type": "message_body_error", "account": email, "id": msg_id,
-                                          "requestId": request_id, "message": "Message not found"})
-                                    continue
-                                if len(body_cache) >= 60:
-                                    body_cache.pop(next(iter(body_cache)))
-                                body_cache[cache_key] = msg
-                            emit({
+                                cache_full_message(email, msg_id, msg)
+                            else:
+                                waiters = [request_id]
+                            body_payload = {
                                 "type": "message_body",
                                 "account": email,
                                 "id": msg_id,
-                                "requestId": request_id,
                                 "from": msg.get("from", ""),
                                 "to": msg.get("to", ""),
                                 "subject": msg.get("subject", ""),
@@ -2552,7 +2574,11 @@ def daemon_loop() -> int:
                                 "bodyHtml": msg.get("displayHtml", ""),
                                 "hasImages": bool(msg.get("hasImages", False)),
                                 "attachments": msg.get("attachments", []) or [],
-                            })
+                            }
+                            for rid in waiters:
+                                payload = dict(body_payload)
+                                payload["requestId"] = rid
+                                emit(payload)
                         else:
                             emit({"type": "message_body_error", "account": email, "id": msg_id,
                                   "requestId": request_id, "message": "unknown account or message"})

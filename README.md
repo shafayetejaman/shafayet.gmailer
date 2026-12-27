@@ -11,7 +11,7 @@
 - `A` / `o` mark-all-read actions still cover **all** matching unread mail across accounts (not just the 100 shown).
 - With >100 unread, older messages that slide into the capped list after you read one are not treated as new notifications; only messages newer than the last successful poll watermark notify.
 - Keyboard-driven panel (no bar widget/icon)
-- Gmail-style reading pane with auto-preview: switching emails immediately shows the subject, sender avatar/name/address, recipient, date, action buttons, and the full message body rendered as safe rich text — bold/italic/underline, headings and larger fonts, lists, quotes, code, and clickable `http(s)` links — while preserving the original line breaks and capping blank lines at two empty lines; fetched asynchronously, with untrusted HTML, remote images and unsafe links stripped
+- Gmail-style reading pane with auto-preview: switching emails immediately shows the subject, sender avatar/name/address, recipient, date, action buttons, and the full message body rendered as safe rich text — bold/italic/underline, headings and larger fonts, lists, quotes, code, and clickable `http(s)` links — while preserving the original line breaks and capping blank lines at two empty lines; fetched asynchronously, with untrusted HTML and unsafe links stripped. Remote/inline images are blocked by default (no image requests until you opt in); press `i` or “Load images (i)” to load them for that message only, with safe local-cache rendering
 - Preview does **not** mark mail read
 - `o` opens the selected message in Gmail (correct account) and then marks **all matching unread mail in all accounts** as read
 - `m` marks only the selected message as read
@@ -25,6 +25,7 @@
   - The notification tells you what a click will do ("Click to copy code", "Click to choose a code", or "Click to mark all read") and never displays the code
 - Optional voice notifications (off by default) announce **sender only** (never subject/body/codes)
 - `y` copies a detected verification code (digits only) to clipboard via `wl-copy`, using the same detector as notifications
+- `i` loads blocked body images for the currently selected message (same as the “Load images” button); loading resets when you select another email
 
 ## Files
 
@@ -37,7 +38,7 @@ Plugin folder (`~/.config/omarchy/plugins/shafayet.gmailer/`):
 - `gmailer.py` – stdlib-only OAuth/Gmail helper (JSONL over stdin/stdout, plus `notify-click`)
 - `gmail-icon.svg` – Gmail icon used for notifications
 - `i18n/en.json` – UI strings
-- `tests/test_gmailer.py` – unit tests
+- `tests/test_gmailer.py`, `tests/test_images.py`, `tests/test_markdown.js` – unit tests
 - `.gitignore` – keeps `__pycache__/` and Python bytecode out of git
 
 Runtime state (outside plugin folder, never committed):
@@ -155,6 +156,7 @@ Keys:
 | `m` | mark selected email as read |
 | `A` | mark all matching unread as read (all accounts); also available via the "Mark all read (A)" button at the top right |
 | `y` | copy verification code (digits only) |
+| `i` | load blocked body images for the selected message |
 | `Esc` | close |
 
 Notes:
@@ -181,11 +183,13 @@ Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mo
   "soundEnabled": true,
   "voiceEnabled": false,
   "selectedAccount": "you@gmail.com",
-  "previewFontSize": 15
+  "previewFontSize": 15,
+  "uiFontSize": 15
 }
 ```
 
-`previewFontSize` sets the preview body font size in pixels (default `15`, clamped to `10`–`30`).
+- `previewFontSize` sets the preview body font size in pixels (default `15`, clamped to `10`–`30`).
+- `uiFontSize` overrides the size of all non-preview UI text (message list, tabs, subject/sender row, buttons, status, attachments, code picker) in pixels (default `15`, clamped to `10`–`30`). It scales the theme's font tokens (`caption`, `body-small`, `body`, `subtitle`, `title`) relative to the theme's base `body` size, so theme font settings still shape the hierarchy.
 
 ## Privacy / safety
 
@@ -194,7 +198,7 @@ Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mo
 - The helper never logs tokens, message bodies, or verification codes.
 - Email content is treated as untrusted:
   - QML renders labels with `textFormat: Text.PlainText`; the preview body is sanitized into a safe Qt rich-text subset (never raw email HTML) in Python and re-checked in JS, preserving bold and relative font sizes while allowing only `http(s)` links
-  - no raw HTML from email is rendered, no remote image loading
+  - no raw HTML from email is rendered; remote and `cid:` body images are blocked by default and loaded only on explicit `i` / “Load images” for the selected message, via SSRF-checked HTTPS and validated local cache files (never remote URLs in QML), capped in size, count and dimensions, with no cookies or referrer
   - notification text is neutralized (markup-shaped content stripped) before sending
   - detected codes are never shown in the notification (the snippet is omitted and code-like digits in the subject are redacted when a code was detected)
 - No email data is passed through a shell command. External commands use argument arrays (`wl-copy`, `xdg-open`, `spd-say`, `canberra-gtk-play`, `omarchy-notification-send`, `python3 … notify-click`).
@@ -203,7 +207,8 @@ Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mo
 
 - **No accounts configured**: run `auth setup` then `auth add`.
 - **Auth errors / 403**: confirm Gmail API is enabled, OAuth consent scope includes `gmail.modify`, and the account is authorized. If the app is in Testing, tokens may expire after 7 days (set to In production).
-- **Rate limits / network errors**: the helper backs off and retries; other accounts continue syncing.
+- **Rate limits / network errors**: the helper backs off and retries; other accounts continue syncing. Status shows `Rate limited (429)` when Gmail throttles sync; preview errors show the API error too.
+- **Slow full-message detail**: polling uses incremental `history.list` (falling back to full resync only when needed), preview requests are debounced and deduplicated in flight, and the full message already fetched for notification code detection is reused for the preview. Each Gmail API call still takes ~0.5–0.8s, so a cold preview is not instantaneous; subsequent selections are served from the in-memory cache.
 - **No notifications**: check your desktop notification settings / Do Not Disturb; also Gmailer suppresses backlog on first seed.
 - **No sound**: `canberra-gtk-play` may be missing or the sound theme may not provide `message-new-email`.
 - **Voice not speaking**: install/configure `spd-say` (speech-dispatcher) and enable `voiceEnabled` in settings.

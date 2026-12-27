@@ -22,6 +22,8 @@ Item {
   property bool voiceEnabled: false
   readonly property int defaultPreviewFontSize: 15
   property int previewFontSize: root.defaultPreviewFontSize
+  readonly property int defaultUiFontSize: 15
+  property int uiFontSize: root.defaultUiFontSize
 
   readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace("file://", "")
   readonly property string helperPath: pluginDir + "/gmailer.py"
@@ -120,6 +122,10 @@ Item {
     root.previewFontSize = isFinite(fontSize) && fontSize > 0
       ? Math.max(10, Math.min(30, Math.round(fontSize)))
       : root.defaultPreviewFontSize
+    var uiSize = Number(obj.uiFontSize)
+    root.uiFontSize = isFinite(uiSize) && uiSize > 0
+      ? Math.max(10, Math.min(30, Math.round(uiSize)))
+      : root.defaultUiFontSize
     _settingsLoaded = true
     ensureSelectedAccount()
   }
@@ -369,7 +375,7 @@ Item {
       "os.replace(tmp,p)\n"+
       "os.chmod(p,0o600)\n"]
     function writeSettings() {
-      payload = JSON.stringify({ soundEnabled: root.soundEnabled, voiceEnabled: root.voiceEnabled, selectedAccount: root.selectedAccount, previewFontSize: root.previewFontSize }) + "\n"
+      payload = JSON.stringify({ soundEnabled: root.soundEnabled, voiceEnabled: root.voiceEnabled, selectedAccount: root.selectedAccount, previewFontSize: root.previewFontSize, uiFontSize: root.uiFontSize }) + "\n"
       running = true
     }
     onStarted: {

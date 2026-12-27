@@ -30,8 +30,20 @@ Item {
 
   // Gmail-style auto-preview: metadata shows immediately, full body loads async.
   readonly property int previewFontSize: (service && service.previewFontSize > 0) ? service.previewFontSize : 15
+  // Non-preview UI font size override: scales the theme's font tokens.
+  readonly property int uiFontSize: (service && service.uiFontSize > 0) ? service.uiFontSize : 15
+  readonly property real uiFontScale: uiFontSize / Math.max(1, Style.font.body)
+  readonly property int fontCaption: Math.max(10, Math.round(Style.font.caption * uiFontScale))
+  readonly property int fontBodySmall: Math.max(11, Math.round(Style.font.bodySmall * uiFontScale))
+  readonly property int fontBody: Math.max(12, Math.round(Style.font.body * uiFontScale))
+  readonly property int fontSubtitle: Math.max(13, Math.round(Style.font.subtitle * uiFontScale))
+  readonly property int fontTitle: Math.max(14, Math.round(Style.font.title * uiFontScale))
+  readonly property int tabHeight: Math.max(Style.space(34), Math.round(fontCaption * 1.6) + Style.space(10))
+  readonly property int codeRowHeight: Math.max(Style.space(34), fontBody + Style.space(18))
+
   property var previewBodies: ({})
   property string previewRequestId: ""
+  property string previewLoadingKey: ""
   property string previewAccount: ""
   property string previewId: ""
   property bool previewLoading: false
@@ -44,8 +56,8 @@ Item {
   readonly property string imageCacheDir: service ? (service.settingsDir + "/images") : ((Quickshell.env("HOME") || "") + "/.local/state/omarchy/gmailer/images")
   property string attachmentStatus: ""
 
-  onSelectedIndexChanged: root.refreshPreview()
-  onMessagesChanged: root.refreshPreview()
+  onSelectedIndexChanged: root.schedulePreviewRefresh()
+  onMessagesChanged: root.schedulePreviewRefresh()
 
   property string pendingCodeRequestId: ""
   property string pendingCodeAccount: ""
@@ -110,6 +122,16 @@ Item {
     rebuildMessages(false)
   }
 
+  function messageSignature(list) {
+    var parts = []
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i]
+      parts.push([m.account, m.accountStatus, m.accountError, m.id, m.from, m.subject,
+                  m.snippet, m.date, m.internalDate].join("\u0001"))
+    }
+    return parts.join("\u0002")
+  }
+
   function rebuildMessages(preserveSelection) {
     var prevAccount = ""
     var prevId = ""
@@ -117,8 +139,11 @@ Item {
       prevAccount = root.messages[root.selectedIndex].account
       prevId = root.messages[root.selectedIndex].id
     }
-    root.messages = Model.visibleMessages(service ? service.accounts : [], root.selectedAccount, root.groupMode)
-    if (root.messages.length === 0) {
+    var next = Model.visibleMessages(service ? service.accounts : [], root.selectedAccount, root.groupMode)
+    // Polling emits a fresh state array every 10s; avoid rebuilding the list
+    // (and re-triggering preview loads) when nothing visible changed.
+    if (messageSignature(next) !== messageSignature(root.messages)) root.messages = next
+    if (next.length === 0) {
       root.selectedIndex = 0
       return
     }
@@ -257,16 +282,35 @@ Item {
     }
   }
 
+  function schedulePreviewRefresh() {
+    previewRefreshTimer.restart()
+  }
+
   function refreshPreview() {
     var msg = currentMessage()
     if (!msg) {
       root.previewAccount = ""
       root.previewId = ""
+      root.previewLoadingKey = ""
+      root.previewRequestId = ""
       root.previewLoading = false
       root.previewError = ""
+      root.imagesLoaded = false
+      root.imagesLoading = false
+      root.imageRequestId = ""
+      root.loadedBodyKey = ""
+      root.loadedBodyHtml = ""
       return
     }
     var key = previewKey(msg.account, msg.id)
+    // Don't restart an in-flight fetch, re-fetch a loaded body, or retry an
+    // error just because a poll refreshed the message list.
+    if (key === root.previewLoadingKey &&
+        (root.previewRequestId !== "" || root.previewError !== "" ||
+         root.previewBodies[key] !== undefined)) {
+      return
+    }
+    root.previewLoadingKey = key
     root.previewAccount = msg.account
     root.previewId = msg.id
     root.previewError = ""
@@ -278,6 +322,7 @@ Item {
     var cached = root.previewBodies[key]
     // Re-fetch if cache is missing or from an older version without attachments.
     if (cached !== undefined && cached.attachments !== undefined) {
+      root.previewRequestId = ""
       root.previewLoading = false
       return
     }
@@ -285,6 +330,7 @@ Item {
     root.previewRequestId = String(Date.now()) + "-" + Math.random().toString(16).slice(2)
     if (!service || !service.requestMessageBody(msg.account, msg.id, root.previewRequestId)) {
       root.previewLoading = false
+      root.previewRequestId = ""
       root.previewError = strings.t("preview.loadFailed")
     }
   }
@@ -431,9 +477,8 @@ Item {
     }
     function onMessageBody(payload) {
       if (!payload) return
-      if (payload.requestId && payload.requestId !== root.previewRequestId) return
-      if (payload.account !== root.previewAccount || payload.id !== root.previewId) return
       var key = previewKey(payload.account, payload.id)
+      // Cache late responses too, so returning to a skipped email is instant.
       var next = ({})
       for (var k in root.previewBodies) next[k] = root.previewBodies[k]
       next[key] = {
@@ -449,6 +494,9 @@ Item {
       var keys = Object.keys(next)
       if (keys.length > 60) delete next[keys[0]]
       root.previewBodies = next
+      if (payload.requestId && payload.requestId !== root.previewRequestId) return
+      if (payload.account !== root.previewAccount || payload.id !== root.previewId) return
+      root.previewRequestId = ""
       root.previewLoading = false
       root.previewError = ""
     }
@@ -456,6 +504,7 @@ Item {
       if (!payload) return
       if (payload.requestId && payload.requestId !== root.previewRequestId) return
       if (payload.account !== root.previewAccount || payload.id !== root.previewId) return
+      root.previewRequestId = ""
       root.previewLoading = false
       root.previewError = payload.message && payload.message !== "" ? String(payload.message) : strings.t("preview.loadFailed")
     }
@@ -501,6 +550,14 @@ Item {
     id: statusTimer
     interval: 3000
     onTriggered: root.statusLine = ""
+  }
+
+  // Debounce preview fetches so rapid j/k only requests the settled selection.
+  Timer {
+    id: previewRefreshTimer
+    interval: 150
+    repeat: false
+    onTriggered: root.refreshPreview()
   }
 
   Process {
@@ -562,16 +619,16 @@ Item {
               Layout.preferredWidth: 1
               Layout.fillWidth: true
               spacing: Style.spacing.sm
-              Text { textFormat: Text.PlainText; text: strings.t("title"); color: Commons.Color.menu.text; font.family: Style.font.family; font.pixelSize: Style.font.title; font.bold: true }
-              Text { textFormat: Text.PlainText; text: "(" + String(service ? (service.totalUnreadText || service.totalUnread) : 0) + ")"; color: Util.alpha(Commons.Color.menu.text, 0.75); font.family: Style.font.family; font.pixelSize: Style.font.body }
+              Text { textFormat: Text.PlainText; text: strings.t("title"); color: Commons.Color.menu.text; font.family: Style.font.family; font.pixelSize: root.fontTitle; font.bold: true }
+              Text { textFormat: Text.PlainText; text: "(" + String(service ? (service.totalUnreadText || service.totalUnread) : 0) + ")"; color: Util.alpha(Commons.Color.menu.text, 0.75); font.family: Style.font.family; font.pixelSize: root.fontBody }
             }
 
             // Account tabs centered in the title bar.
             Item {
               Layout.fillWidth: true
               Layout.preferredWidth: 2
-              Layout.preferredHeight: Style.space(34)
-              implicitHeight: Style.space(34)
+              Layout.preferredHeight: root.tabHeight
+              implicitHeight: root.tabHeight
 
               Flickable {
                 id: tabsFlick
@@ -591,7 +648,7 @@ Item {
                     foreground: Commons.Color.menu.text
                     accent: Commons.Color.menu.selectedText
                     fontFamily: Style.font.family
-                    fontSize: Style.font.caption
+                    fontSize: root.fontCaption
                     horizontalPadding: Style.space(10)
                     verticalPadding: Style.space(5)
                     selected: root.groupMode === "all"
@@ -610,7 +667,7 @@ Item {
                       foreground: Commons.Color.menu.text
                       accent: Commons.Color.menu.selectedText
                       fontFamily: Style.font.family
-                      fontSize: Style.font.caption
+                      fontSize: root.fontCaption
                       horizontalPadding: Style.space(10)
                       verticalPadding: Style.space(5)
                       selected: root.groupMode === "single" && root.selectedAccount === email
@@ -638,7 +695,7 @@ Item {
                 bordered: true
                 borderSpec: Border.flat(Commons.Color.accent, Math.max(1, Style.normalBorderWidth))
                 fontFamily: Style.font.family
-                fontSize: Style.font.caption
+                fontSize: root.fontCaption
                 horizontalPadding: Style.space(10)
                 verticalPadding: Style.space(5)
                 text: strings.t("action.markAllRead")
@@ -653,7 +710,7 @@ Item {
             text: root.statusLine !== "" ? root.statusLine : root.accountStatusLine()
             color: root.statusLine !== "" ? Commons.Color.menu.selectedText : Util.alpha(Commons.Color.menu.text, 0.72)
             font.family: Style.font.family
-            font.pixelSize: Style.font.caption
+            font.pixelSize: root.fontCaption
             elide: Text.ElideRight
             maximumLineCount: 1
           }
@@ -687,7 +744,7 @@ Item {
                     required property int index
                     readonly property var msg: root.messages[index]
                     width: ListView.view.width
-                    height: Math.max(Style.space(54), col.implicitHeight + Style.space(12))
+                    height: Math.max(Style.space(60), col.implicitHeight + Style.space(12))
                     radius: Math.max(4, Style.cornerRadius - 4)
                     color: index === root.selectedIndex ? Commons.Color.menu.selectedBackground : "transparent"
 
@@ -699,11 +756,11 @@ Item {
                       RowLayout {
                         width: parent.width
                         spacing: Style.space(8)
-                        Text { Layout.fillWidth: true; textFormat: Text.PlainText; text: msg ? (msg.fromName || msg.from || "") : ""; color: index === root.selectedIndex ? Commons.Color.menu.selectedText : Commons.Color.menu.text; font.family: Style.font.family; font.pixelSize: Style.font.body; font.bold: true; elide: Text.ElideRight; maximumLineCount: 1 }
-                        Text { textFormat: Text.PlainText; text: msg ? Model.shortDate(msg.date, msg.internalDate) : ""; color: index === root.selectedIndex ? Util.alpha(Commons.Color.menu.selectedText, 0.8) : Util.alpha(Commons.Color.menu.text, 0.6); font.family: Style.font.family; font.pixelSize: Style.font.caption }
+                        Text { Layout.fillWidth: true; textFormat: Text.PlainText; text: msg ? (msg.fromName || msg.from || "") : ""; color: index === root.selectedIndex ? Commons.Color.menu.selectedText : Commons.Color.menu.text; font.family: Style.font.family; font.pixelSize: root.fontBody; font.bold: true; elide: Text.ElideRight; maximumLineCount: 1 }
+                        Text { textFormat: Text.PlainText; text: msg ? Model.shortDate(msg.date, msg.internalDate) : ""; color: index === root.selectedIndex ? Util.alpha(Commons.Color.menu.selectedText, 0.8) : Util.alpha(Commons.Color.menu.text, 0.6); font.family: Style.font.family; font.pixelSize: root.fontCaption }
                       }
-                      Text { width: parent.width; textFormat: Text.PlainText; text: msg ? (msg.subject || "(No subject)") : ""; color: index === root.selectedIndex ? Commons.Color.menu.selectedText : Commons.Color.menu.text; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall; elide: Text.ElideRight; maximumLineCount: 1 }
-                      Text { width: parent.width; textFormat: Text.PlainText; text: msg ? ((root.groupMode === "all" ? ("[" + msg.account + "] ") : "") + (msg.snippet || "")) : ""; color: index === root.selectedIndex ? Util.alpha(Commons.Color.menu.selectedText, 0.8) : Util.alpha(Commons.Color.menu.text, 0.62); font.family: Style.font.family; font.pixelSize: Style.font.caption; elide: Text.ElideRight; maximumLineCount: 1 }
+                      Text { width: parent.width; textFormat: Text.PlainText; text: msg ? (msg.subject || "(No subject)") : ""; color: index === root.selectedIndex ? Commons.Color.menu.selectedText : Commons.Color.menu.text; font.family: Style.font.family; font.pixelSize: root.fontBodySmall; elide: Text.ElideRight; maximumLineCount: 1 }
+                      Text { width: parent.width; textFormat: Text.PlainText; text: msg ? ((root.groupMode === "all" ? ("[" + msg.account + "] ") : "") + (msg.snippet || "")) : ""; color: index === root.selectedIndex ? Util.alpha(Commons.Color.menu.selectedText, 0.8) : Util.alpha(Commons.Color.menu.text, 0.62); font.family: Style.font.family; font.pixelSize: root.fontCaption; elide: Text.ElideRight; maximumLineCount: 1 }
                     }
 
                     MouseArea {
@@ -723,7 +780,7 @@ Item {
                   text: (service && (service.accounts || []).length === 0) ? strings.t("empty.noAccounts") : strings.t("empty.noUnread")
                   color: Util.alpha(Commons.Color.menu.text, 0.6)
                   font.family: Style.font.family
-                  font.pixelSize: Style.font.body
+                  font.pixelSize: root.fontBody
                 }
               }
 
@@ -747,7 +804,7 @@ Item {
                     text: currentMessage() ? (currentMessage().subject || "(No subject)") : ""
                     color: Commons.Color.menu.text
                     font.family: Style.font.family
-                    font.pixelSize: Style.font.subtitle
+                    font.pixelSize: root.fontSubtitle
                     font.bold: true
                     wrapMode: Text.Wrap
                     maximumLineCount: 2
@@ -762,8 +819,8 @@ Item {
                     spacing: Style.space(10)
 
                     Rectangle {
-                      Layout.preferredWidth: Style.space(36)
-                      Layout.preferredHeight: Style.space(36)
+                      Layout.preferredWidth: Math.max(Style.space(36), root.fontBody + Style.space(20))
+                      Layout.preferredHeight: Math.max(Style.space(36), root.fontBody + Style.space(20))
                       radius: width / 2
                       color: Model.avatarColor(root.previewFrom())
 
@@ -773,7 +830,7 @@ Item {
                         text: Model.avatarInitial(root.previewFrom())
                         color: "#ffffff"
                         font.family: Style.font.family
-                        font.pixelSize: Style.font.body
+                        font.pixelSize: root.fontBody
                         font.bold: true
                       }
                     }
@@ -790,7 +847,7 @@ Item {
                           text: Model.senderName(root.previewFrom())
                           color: Commons.Color.menu.text
                           font.family: Style.font.family
-                          font.pixelSize: Style.font.bodySmall
+                          font.pixelSize: root.fontBodySmall
                           font.bold: true
                           elide: Text.ElideRight
                           maximumLineCount: 1
@@ -801,7 +858,7 @@ Item {
                           text: (Model.senderAddress(root.previewFrom()) !== Model.senderName(root.previewFrom())) ? ("<" + Model.senderAddress(root.previewFrom()) + ">") : ""
                           color: Util.alpha(Commons.Color.menu.text, 0.65)
                           font.family: Style.font.family
-                          font.pixelSize: Style.font.caption
+                          font.pixelSize: root.fontCaption
                           elide: Text.ElideRight
                           maximumLineCount: 1
                         }
@@ -813,7 +870,7 @@ Item {
                         text: strings.t("preview.to") + " " + (currentMessage() ? currentMessage().account : "")
                         color: Util.alpha(Commons.Color.menu.text, 0.65)
                         font.family: Style.font.family
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: root.fontCaption
                         elide: Text.ElideRight
                         maximumLineCount: 1
                       }
@@ -826,7 +883,7 @@ Item {
                       text: Model.shortDate(root.previewDate(), currentMessage() ? currentMessage().internalDate : "")
                       color: Util.alpha(Commons.Color.menu.text, 0.6)
                       font.family: Style.font.family
-                      font.pixelSize: Style.font.caption
+                      font.pixelSize: root.fontCaption
                       elide: Text.ElideRight
                       maximumLineCount: 1
                     }
@@ -839,78 +896,56 @@ Item {
                     Button {
                       foreground: Commons.Color.menu.text
                       accent: Commons.Color.menu.selectedText
+                      bordered: true
+                      borderSpec: Border.flat(Commons.Color.accent, Math.max(1, Style.normalBorderWidth))
                       fontFamily: Style.font.family
-                      fontSize: Style.font.caption
-                      horizontalPadding: Style.space(8)
-                      verticalPadding: Style.space(4)
+                      fontSize: root.fontCaption
+                      horizontalPadding: Style.space(10)
+                      verticalPadding: Style.space(5)
                       text: strings.t("preview.openInGmail")
                       onClicked: root.openSelectedInGmail()
                     }
                     Button {
                       foreground: Commons.Color.menu.text
                       accent: Commons.Color.menu.selectedText
+                      bordered: true
+                      borderSpec: Border.flat(Commons.Color.accent, Math.max(1, Style.normalBorderWidth))
                       fontFamily: Style.font.family
-                      fontSize: Style.font.caption
-                      horizontalPadding: Style.space(8)
-                      verticalPadding: Style.space(4)
+                      fontSize: root.fontCaption
+                      horizontalPadding: Style.space(10)
+                      verticalPadding: Style.space(5)
                       text: strings.t("preview.markRead")
                       onClicked: root.markSelectedRead()
                     }
                     Button {
                       foreground: Commons.Color.menu.text
                       accent: Commons.Color.menu.selectedText
+                      bordered: true
+                      borderSpec: Border.flat(Commons.Color.accent, Math.max(1, Style.normalBorderWidth))
                       fontFamily: Style.font.family
-                      fontSize: Style.font.caption
-                      horizontalPadding: Style.space(8)
-                      verticalPadding: Style.space(4)
+                      fontSize: root.fontCaption
+                      horizontalPadding: Style.space(10)
+                      verticalPadding: Style.space(5)
                       text: strings.t("preview.copyCode")
                       onClicked: root.copyCodeFromSelection()
+                    }
+                    Button {
+                      visible: root.previewShowImageBar()
+                      foreground: Commons.Color.menu.text
+                      accent: Commons.Color.menu.selectedText
+                      bordered: true
+                      borderSpec: Border.flat(Commons.Color.accent, Math.max(1, Style.normalBorderWidth))
+                      fontFamily: Style.font.family
+                      fontSize: root.fontCaption
+                      horizontalPadding: Style.space(10)
+                      verticalPadding: Style.space(5)
+                      text: strings.t("preview.loadImages")
+                      onClicked: root.loadPreviewImages()
                     }
                     Item { Layout.fillWidth: true }
                   }
 
                   Rectangle { Layout.fillWidth: true; height: 1; color: Util.alpha(Commons.Color.menu.text, 0.1) }
-
-                  // Shown only when the message has images and they have not been loaded yet.
-                  Rectangle {
-                    Layout.fillWidth: true
-                    visible: root.previewShowImageBar()
-                    implicitHeight: imageBarRow.implicitHeight + Style.space(10)
-                    radius: Math.max(4, Style.cornerRadius - 4)
-                    color: Util.alpha(Commons.Color.menu.text, 0.04)
-                    border.color: Commons.Color.menu.border
-                    border.width: 1
-
-                    RowLayout {
-                      id: imageBarRow
-                      anchors.fill: parent
-                      anchors.leftMargin: Style.space(10)
-                      anchors.rightMargin: Style.space(8)
-                      spacing: Style.space(8)
-
-                      Text {
-                        Layout.fillWidth: true
-                        textFormat: Text.PlainText
-                        text: strings.t("preview.imagesBlocked")
-                        color: Commons.Color.menu.text
-                        font.family: Style.font.family
-                        font.pixelSize: Style.font.caption
-                        elide: Text.ElideRight
-                        maximumLineCount: 1
-                      }
-                      Button {
-                        foreground: Commons.Color.menu.text
-                        accent: Commons.Color.menu.selectedText
-                        bordered: true
-                        fontFamily: Style.font.family
-                        fontSize: Style.font.caption
-                        horizontalPadding: Style.space(8)
-                        verticalPadding: Style.space(4)
-                        text: strings.t("preview.loadImages")
-                        onClicked: root.loadPreviewImages()
-                      }
-                    }
-                  }
 
                   Flickable {
                     id: previewFlick
@@ -925,6 +960,33 @@ Item {
                       id: previewBody
                       width: parent.width
                       spacing: Style.space(14)
+
+                      // Top of the scrollable preview content, so scrolling moves it away.
+                      Rectangle {
+                        width: parent.width
+                        visible: root.previewShowImageBar()
+                        implicitHeight: imageBarText.implicitHeight + Style.space(10)
+                        radius: Math.max(4, Style.cornerRadius - 4)
+                        color: Util.alpha(Commons.Color.menu.text, 0.04)
+                        border.color: Commons.Color.menu.border
+                        border.width: 1
+
+                        Text {
+                          id: imageBarText
+                          anchors.left: parent.left
+                          anchors.right: parent.right
+                          anchors.verticalCenter: parent.verticalCenter
+                          anchors.leftMargin: Style.space(10)
+                          anchors.rightMargin: Style.space(10)
+                          textFormat: Text.PlainText
+                          text: strings.t("preview.imagesBlocked")
+                          color: Commons.Color.menu.text
+                          font.family: Style.font.family
+                          font.pixelSize: root.fontCaption
+                          elide: Text.ElideRight
+                          maximumLineCount: 1
+                        }
+                      }
 
                       Text {
                         width: parent.width
@@ -956,7 +1018,7 @@ Item {
                           text: strings.t("preview.attachments")
                           color: Util.alpha(Commons.Color.menu.text, 0.72)
                           font.family: Style.font.family
-                          font.pixelSize: Style.font.caption
+                          font.pixelSize: root.fontCaption
                           font.bold: true
                         }
 
@@ -993,7 +1055,7 @@ Item {
                                     text: root.attachmentDisplayName(att)
                                     color: Commons.Color.menu.text
                                     font.family: Style.font.family
-                                    font.pixelSize: Style.font.caption
+                                    font.pixelSize: root.fontCaption
                                     elide: Text.ElideMiddle
                                     maximumLineCount: 1
                                   }
@@ -1003,7 +1065,7 @@ Item {
                                     text: root.attachmentMeta(att)
                                     color: Util.alpha(Commons.Color.menu.text, 0.6)
                                     font.family: Style.font.family
-                                    font.pixelSize: Style.font.caption
+                                    font.pixelSize: root.fontCaption
                                     elide: Text.ElideRight
                                     maximumLineCount: 1
                                   }
@@ -1013,7 +1075,7 @@ Item {
                                   foreground: Commons.Color.menu.text
                                   accent: Commons.Color.menu.selectedText
                                   fontFamily: Style.font.family
-                                  fontSize: Style.font.caption
+                                  fontSize: root.fontCaption
                                   horizontalPadding: Style.space(8)
                                   verticalPadding: Style.space(4)
                                   text: strings.t("preview.open")
@@ -1024,7 +1086,7 @@ Item {
                                   foreground: Commons.Color.menu.text
                                   accent: Commons.Color.menu.selectedText
                                   fontFamily: Style.font.family
-                                  fontSize: Style.font.caption
+                                  fontSize: root.fontCaption
                                   horizontalPadding: Style.space(8)
                                   verticalPadding: Style.space(4)
                                   text: strings.t("preview.download")
@@ -1058,7 +1120,7 @@ Item {
                   text: strings.t("preview.none")
                   color: Util.alpha(Commons.Color.menu.text, 0.6)
                   font.family: Style.font.family
-                  font.pixelSize: Style.font.body
+                  font.pixelSize: root.fontBody
                 }
               }
             }
@@ -1084,17 +1146,17 @@ Item {
               anchors.fill: parent
               anchors.margins: Style.space(16)
               spacing: Style.space(8)
-              Text { textFormat: Text.PlainText; text: strings.t("codePicker.title"); color: Commons.Color.menu.text; font.family: Style.font.family; font.pixelSize: Style.font.body; font.bold: true }
+              Text { textFormat: Text.PlainText; text: strings.t("codePicker.title"); color: Commons.Color.menu.text; font.family: Style.font.family; font.pixelSize: root.fontBody; font.bold: true }
               Repeater {
                 model: root.codeChoices
                 delegate: Rectangle {
                   required property int index
                   required property var modelData
                   width: codeCol.width
-                  height: Style.space(34)
+                  height: root.codeRowHeight
                   radius: 4
                   color: index === root.codePickerIndex ? Commons.Color.menu.selectedBackground : "transparent"
-                  Text { anchors.verticalCenter: parent.verticalCenter; anchors.left: parent.left; anchors.leftMargin: Style.space(10); textFormat: Text.PlainText; text: String(modelData); color: index === root.codePickerIndex ? Commons.Color.menu.selectedText : Commons.Color.menu.text; font.family: Style.font.family; font.pixelSize: Style.font.body }
+                  Text { anchors.verticalCenter: parent.verticalCenter; anchors.left: parent.left; anchors.leftMargin: Style.space(10); textFormat: Text.PlainText; text: String(modelData); color: index === root.codePickerIndex ? Commons.Color.menu.selectedText : Commons.Color.menu.text; font.family: Style.font.family; font.pixelSize: root.fontBody }
                   MouseArea { anchors.fill: parent; hoverEnabled: true; onEntered: root.codePickerIndex = index; onClicked: root.copyCode(String(modelData)) }
                 }
               }

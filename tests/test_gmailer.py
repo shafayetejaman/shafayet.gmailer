@@ -772,6 +772,43 @@ class GmailerTests(unittest.TestCase):
         gmailer.persist_account_runtime(st, rt)
         self.assertEqual(st["accounts"]["a@example.com"]["knownIds"], known)
 
+    def test_sync_one_account_uses_history_instead_of_full_resync(self):
+        fake = FakeApi()
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        st = {"accounts": {"a@example.com": {"needs_initial_seed": True, "seeded": False,
+                                             "historyId": "", "knownIds": []}}}
+        rt = gmailer.load_runtime_from_state(st, "a@example.com")
+        gmailer.full_sync_account(cfg, st, rt)
+        self.assertEqual(fake.history_calls, [])
+
+        # Idle poll: should only call /history, never /profile or per-message
+        # metadata for the existing unread list.
+        calls = []
+        def tracking(method, path, cfg_, email_, params=None, data=None):
+            calls.append((method, path))
+            return fake.handler(method, path, cfg_, email_, params, data)
+        gmailer.gmail_get_valid = tracking
+        result = gmailer.sync_one_account(cfg, st, rt)
+        self.assertEqual(result, [])
+        self.assertEqual([p for _, p in calls], ["/history"])
+        self.assertEqual(rt.status, "ok")
+
+    def test_codes_and_full_message_returns_both(self):
+        fake = FakeApi()
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+
+        cfg = {"client_id": "x", "client_secret": "y"}
+        codes, full = gmailer.codes_and_full_message(cfg, "a@example.com", "m1")
+        self.assertEqual(codes, ["123456"])
+        self.assertEqual(full["id"], "m1")
+        self.assertEqual(full["subject"], "Your verification code")
+
 
 if __name__ == "__main__":
     unittest.main()
