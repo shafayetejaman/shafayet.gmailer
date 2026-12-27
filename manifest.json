@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "shafayet.gmailer",
+  "name": "Gmailer",
+  "version": "1.0.0",
+  "author": "shafayet",
+  "description": "Unread Gmail for multiple accounts in a keyboard-driven panel",
+  "kinds": [
+    "panel",
+    "service"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "panel": "Panel.qml",
+    "service": "Service.qml"
+  }
+}

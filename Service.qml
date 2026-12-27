@@ -1,0 +1,280 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons as Commons
+import "GmailerModel.js" as Model
+
+Item {
+  id: root
+
+  property var shell: null
+  property bool opened: false
+
+  // Config/state exposed to panel
+  property var accounts: []
+  property int totalUnread: 0
+  property string statusMessage: ""
+  property bool helperReady: false
+  property string selectedAccount: ""
+  property bool soundEnabled: true
+  property bool voiceEnabled: false
+
+  readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace("file://", "")
+  readonly property string helperPath: pluginDir + "/gmailer.py"
+  readonly property string settingsDir: (Quickshell.env("HOME") || "") + "/.config/gmailer"
+  readonly property string settingsPath: settingsDir + "/plugin-settings.json"
+
+  property bool _settingsLoaded: false
+  property var _seenNotificationKeys: ({})
+  property bool _suppressNotificationsUntilState: true
+
+  signal newMail(var payload)
+  signal openUrl(string url)
+
+  function open(payloadJson) {
+    root.opened = true
+  }
+  function close() { root.opened = false }
+  function toggle() { root.opened = !root.opened }
+
+  function accountEmails() {
+    var out = []
+    for (var i = 0; i < accounts.length; i++) {
+      if (accounts[i] && accounts[i].email) out.push(accounts[i].email)
+    }
+    return out
+  }
+
+  function accountByEmail(email) {
+    for (var i = 0; i < accounts.length; i++) {
+      if (accounts[i] && accounts[i].email === email) return accounts[i]
+    }
+    return null
+  }
+
+  function messagesForAccount(email) {
+    var acct = accountByEmail(email)
+    return (acct && acct.messages) ? acct.messages : []
+  }
+
+  function allMessages() {
+    var out = []
+    for (var i = 0; i < accounts.length; i++) {
+      var a = accounts[i] || {}
+      var msgs = a.messages || []
+      for (var j = 0; j < msgs.length; j++) {
+        var m = msgs[j]
+        out.push({
+          account: a.email || "",
+          accountStatus: a.status || "",
+          accountError: a.error || "",
+          id: m.id || "",
+          threadId: m.threadId || "",
+          from: m.from || "",
+          subject: m.subject || "",
+          snippet: m.snippet || "",
+          date: m.date || "",
+          internalDate: m.internalDate || ""
+        })
+      }
+    }
+    out.sort(function(a, b) { return Number(b.internalDate || 0) - Number(a.internalDate || 0) })
+    return out
+  }
+
+  function ensureSelectedAccount() {
+    var emails = accountEmails()
+    if (emails.length === 0) { selectedAccount = ""; return }
+    if (selectedAccount !== "" && emails.indexOf(selectedAccount) >= 0) return
+    selectedAccount = emails[0]
+  }
+
+  function selectNextAccount(delta) {
+    var emails = accountEmails()
+    if (emails.length === 0) return
+    var idx = emails.indexOf(selectedAccount)
+    if (idx < 0) idx = 0
+    idx = (idx + delta + emails.length) % emails.length
+    selectedAccount = emails[idx]
+  }
+
+  function saveSettings() {
+    if (!_settingsLoaded) return
+    settingsWriter.writeSettings()
+  }
+
+  function loadSettings() {
+    settingsReader.path = root.settingsPath
+  }
+
+  function applySettings(obj) {
+    if (!obj || typeof obj !== "object") obj = {}
+    if (typeof obj.soundEnabled === "boolean") root.soundEnabled = obj.soundEnabled
+    if (typeof obj.voiceEnabled === "boolean") root.voiceEnabled = obj.voiceEnabled
+    if (typeof obj.selectedAccount === "string") root.selectedAccount = obj.selectedAccount
+    _settingsLoaded = true
+    ensureSelectedAccount()
+  }
+
+  function sendCommand(obj) {
+    if (!helperProc.running) return false
+    try {
+      helperProc.write(JSON.stringify(obj) + "\n")
+      return true
+    } catch (e) {
+      return false
+    }
+  }
+
+  function pollNow() { sendCommand({cmd: "poll"}) }
+  function markRead(account, id) { sendCommand({cmd: "mark_read", account: account, id: id}) }
+  function markAllRead() { sendCommand({cmd: "mark_all_read"}) }
+  function openAndMarkAllRead(account, id) { sendCommand({cmd: "open_mark_all_read", account: account, id: id}) }
+
+  function notifyNewMail(account, message) {
+    if (_suppressNotificationsUntilState) return
+    var key = String(account || "") + ":" + String((message && message.id) || "")
+    if (!key || key === ":") return
+    if (_seenNotificationKeys[key]) return
+    _seenNotificationKeys[key] = true
+
+    var from = Model.senderName((message && message.from) || "")
+    var subject = Model.safeText((message && message.subject) || "(No subject)")
+    var body = Model.safeText((message && message.snippet) || "")
+    // Neutralize markup before it reaches notifications by using plain strings only.
+    var summary = from !== "" ? from : String(account || "Gmail")
+    var text = subject + (body !== "" ? "\n" + body : "")
+    Quickshell.execDetached(["notify-send", "--app-name=Gmailer", "--", summary, text])
+
+    if (root.soundEnabled) playSound()
+    if (root.voiceEnabled) speakSender(from)
+  }
+
+  function playSound() {
+    // Use a common freedesktop sound if available; no shell, no email data.
+    Quickshell.execDetached(["canberra-gtk-play", "-i", "message-new-email"])
+  }
+
+  function speakSender(sender) {
+    var name = Model.safeText(sender || "")
+    if (name === "") name = "Unknown sender"
+    // Never include subject/body/codes. Argument array only.
+    Quickshell.execDetached(["spd-say", "--", "New email from " + name])
+  }
+
+  function handleHelperLine(line) {
+    var raw = String(line || "").trim()
+    if (!raw) return
+    var obj
+    try { obj = JSON.parse(raw) } catch (e) { return }
+    if (!obj || typeof obj !== "object") return
+
+    if (obj.type === "ready") {
+      root.helperReady = true
+      if (Array.isArray(obj.accounts) && obj.accounts.length > 0 && root.selectedAccount === "") {
+        root.selectedAccount = String(obj.accounts[0])
+      }
+      return
+    }
+    if (obj.type === "state") {
+      root.accounts = Array.isArray(obj.accounts) ? obj.accounts : []
+      root.totalUnread = Number(obj.totalUnread || 0)
+      ensureSelectedAccount()
+      // first state after startup means we've synced/backlog seen; allow future new_mail notifications only.
+      _suppressNotificationsUntilState = false
+      return
+    }
+    if (obj.type === "new_mail") {
+      notifyNewMail(obj.account || "", obj.message || {})
+      root.newMail(obj)
+      return
+    }
+    if (obj.type === "open_url") {
+      var url = String(obj.url || "")
+      if (url.indexOf("https://mail.google.com/") === 0) {
+        Quickshell.execDetached(["xdg-open", url])
+        root.openUrl(url)
+      }
+      return
+    }
+    if (obj.type === "info" || obj.type === "error") {
+      root.statusMessage = String(obj.message || "")
+      statusClear.restart()
+      return
+    }
+  }
+
+
+
+  Timer {
+    id: statusClear
+    interval: 5000
+    onTriggered: root.statusMessage = ""
+  }
+
+  // Read settings (plain file). No email secrets here.
+  FileView {
+    id: settingsReader
+    printErrors: false
+    onLoaded: {
+      var obj = ({})
+      try { obj = JSON.parse(text()) } catch (e) { obj = ({}) }
+      root.applySettings(obj)
+    }
+    onLoadFailed: root.applySettings({})
+  }
+
+  // Persist settings safely (0600) without passing data through a shell.
+  Process {
+    id: settingsWriter
+    property string payload: "{}"
+    stdinEnabled: true
+    command: ["python3", "-c", "import os,sys,json; d=os.path.expanduser('~/.config/gmailer'); os.makedirs(d,mode=0o700,exist_ok=True)\n"+
+      "p=os.path.join(d,'plugin-settings.json'); tmp=p+'.tmp'\n"+
+      "data=sys.stdin.read()\n"+
+      "fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)\n"+
+      "with os.fdopen(fd,'w',encoding='utf-8') as f: f.write(data)\n"+
+      "os.replace(tmp,p)\n"+
+      "os.chmod(p,0o600)\n"]
+    function writeSettings() {
+      payload = JSON.stringify({ soundEnabled: root.soundEnabled, voiceEnabled: root.voiceEnabled, selectedAccount: root.selectedAccount }) + "\n"
+      running = true
+    }
+    onStarted: {
+      write(payload)
+      stdinEnabled = false
+    }
+    onExited: stdinEnabled = true
+  }
+
+  Process {
+    id: helperProc
+    running: true
+    command: ["python3", root.helperPath, "run"]
+    stdinEnabled: true
+    stdout: SplitParser {
+      onRead: function(line) { root.handleHelperLine(line) }
+    }
+    stderr: SplitParser {
+      onRead: function(line) {
+        // Diagnostics only; never shown as email content. Keep quiet in UI.
+        console.warn("gmailer helper:", String(line || ""))
+      }
+    }
+    onExited: function(code, status) {
+      root.helperReady = false
+      restartTimer.restart()
+    }
+  }
+
+  Timer {
+    id: restartTimer
+    interval: 3000
+    onTriggered: if (!helperProc.running) helperProc.running = true
+  }
+
+  Component.onCompleted: loadSettings()
+  Component.onDestruction: {
+    try { sendCommand({cmd: "shutdown"}) } catch (e) {}
+  }
+}

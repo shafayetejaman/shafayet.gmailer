@@ -1,0 +1,21 @@
+{
+  "title": "Gmailer",
+  "mode.all": "All accounts",
+  "mode.single": "Selected account",
+  "hint.keys": "j/k move  gg/G jump  h/l account  Enter preview  o open  m mark read  A mark all read  y copy code  Esc close",
+  "action.markAllRead": "Mark all read",
+  "preview.none": "No message selected",
+  "preview.placeholder": "Select a message and press Enter to preview.",
+  "empty.noAccounts": "No accounts configured. Run gmailer.py auth setup/add.",
+  "empty.noUnread": "No unread mail.",
+  "status.opening": "Opening in Gmail and marking all unread as read…",
+  "status.markedRead": "Marked selected message as read.",
+  "status.markedAllRead": "Marking all unread as read…",
+  "status.noCode": "No verification code found.",
+  "status.copiedCode": "Code copied.",
+  "status.copyFailed": "Could not copy code.",
+  "status.noService": "Service unavailable.",
+  "status.noAccounts": "No configured accounts.",
+  "status.allAccounts": "All accounts",
+  "codePicker.title": "Copy code"
+}

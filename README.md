@@ -1,0 +1,187 @@
+# Gmailer (Omarchy shell plugin)
+
+`shafayet.gmailer` is a personal Omarchy shell plugin that shows unread Gmail across multiple accounts in a keyboard-driven panel. It uses a Python stdlib helper for OAuth and Gmail API access; QML does no network calls.
+
+## What it does
+
+- Unread inbox mail only: `in:inbox is:unread -category:promotions -category:social`
+- Multiple Gmail accounts
+- Polls every 10 seconds (open or closed), uses Gmail History API (`history.list`) and falls back to full resync when history expires
+- Keyboard-driven panel (no bar widget/icon)
+- Preview does **not** mark mail read
+- `o` opens the selected message in Gmail (correct account) and then marks **all matching unread mail in all accounts** as read
+- `m` marks only the selected message as read
+- `A` marks all matching unread mail in all accounts as read
+- One desktop notification per genuinely new email (default sound). No backlog notifications on first run or when adding an account, and no repeats after restart.
+- Optional voice notifications (off by default) announce **sender only** (never subject/body/codes)
+- `y` copies a detected verification code (digits only) to clipboard via `wl-copy`
+
+## Files
+
+Plugin folder (`~/.config/omarchy/plugins/shafayet.gmailer/`):
+
+- `manifest.json` – plugin manifest (`panel` + `service`)
+- `Service.qml` – background polling/process bridge/notifications
+- `Panel.qml` – keyboard-driven window
+- `GmailerModel.js` – small UI/code-detection helpers
+- `gmailer.py` – stdlib-only OAuth/Gmail helper (JSONL over stdin/stdout)
+- `i18n/en.json` – UI strings
+- `tests/test_gmailer.py` – unit tests
+
+Runtime state (outside plugin folder, never committed):
+
+- `~/.config/gmailer/` (directory `0700`)
+  - `config.json` (`0600`, OAuth client config + account list)
+  - `tokens/<email>.json` (`0600`, OAuth tokens)
+  - `state.json` (`0600`, history IDs / seen IDs / notification suppression state)
+  - `plugin-settings.json` (`0600`, small UI settings like sound/voice)
+
+## Install / dev
+
+This plugin is already in place if you are reading this from:
+
+```bash
+~/.config/omarchy/plugins/shafayet.gmailer
+```
+
+Validate:
+
+```bash
+omarchy plugin validate ~/.config/omarchy/plugins/shafayet.gmailer
+```
+
+Run tests:
+
+```bash
+python3 -m unittest discover -s ~/.config/omarchy/plugins/shafayet.gmailer/tests -p 'test_*.py'
+```
+
+## Hyprland binding (documented only)
+
+Add this to `~/.config/hypr/bindings.lua` (**do not** let this plugin edit it automatically):
+
+```lua
+bindd = SUPER SHIFT, PERIOD, Gmailer, exec, omarchy-shell shell toggle shafayet.gmailer '{}'
+```
+
+Then reload/restart Hyprland config as you normally do.
+
+## Google Cloud setup (required)
+
+Each user creates their own Google OAuth Desktop app (no client secret/ID is shipped in this repo).
+
+1. Go to [Google Cloud Console](https://console.cloud.google.com/).
+2. Create a project (or select an existing one).
+3. Enable the **Gmail API** for the project:
+   - APIs & Services -> Library -> search for “Gmail API” -> Enable.
+4. Configure OAuth consent screen:
+   - APIs & Services -> OAuth consent screen.
+   - User type: **External** (typical for personal Gmail accounts) unless you are using Workspace internal-only.
+   - Fill required app info (app name, support email, developer contact).
+   - Add scope: `https://www.googleapis.com/auth/gmail.modify`
+   - Add your Gmail address as a test user while in Testing mode.
+5. **Important: set publishing status to “In production”** (not Testing) for personal use.
+   - Why: OAuth tokens for apps in **Testing** expire after 7 days, which breaks polling/auth repeatedly.
+   - “In production” for a personal desktop OAuth app may show an unverified-app warning during consent; for your own app/account this is expected. You can proceed through the advanced/continue flow.
+6. Create OAuth client credentials:
+   - APIs & Services -> Credentials -> Create Credentials -> **OAuth client ID**
+   - Application type: **Desktop app**
+   - Download/copy the client ID and client secret.
+
+## Configure auth in Gmailer
+
+Save your Desktop OAuth client credentials locally (stored in `~/.config/gmailer/config.json`, mode `0600`):
+
+```bash
+python3 ~/.config/omarchy/plugins/shafayet.gmailer/gmailer.py auth setup
+```
+
+Or non-interactively:
+
+```bash
+python3 ~/.config/omarchy/plugins/shafayet.gmailer/gmailer.py auth setup --client-id 'YOUR_CLIENT_ID' --client-secret 'YOUR_CLIENT_SECRET'
+```
+
+Add an account (opens browser for Google consent; uses loopback redirect on `127.0.0.1` with PKCE + state):
+
+```bash
+python3 ~/.config/omarchy/plugins/shafayet.gmailer/gmailer.py auth add
+```
+
+Add more accounts by running `auth add` again.
+
+List configured accounts:
+
+```bash
+python3 ~/.config/omarchy/plugins/shafayet.gmailer/gmailer.py auth list
+```
+
+Remove an account:
+
+```bash
+python3 ~/.config/omarchy/plugins/shafayet.gmailer/gmailer.py auth remove you@gmail.com
+```
+
+## Usage (panel)
+
+Toggle panel (bind this to `SUPER SHIFT .` as shown above):
+
+```bash
+omarchy-shell shell toggle shafayet.gmailer '{}'
+```
+
+Keys:
+
+| Key | Action |
+|---|---|
+| `j` / `k` | next / previous email |
+| `gg` / `G` | first / last |
+| `h` / `l` | previous / next account (switches to selected-account view) |
+| `Enter` | preview selected email |
+| `o` | open selected email in Gmail (correct account), then mark **all** matching unread as read (all accounts) |
+| `m` | mark selected email as read |
+| `A` | mark all matching unread as read (all accounts) |
+| `y` | copy verification code (digits only) |
+| `Esc` | leave preview, then close |
+
+Notes:
+- **Preview never marks mail read.**
+- “Mark all read” applies to the same unread query used by the panel (`in:inbox is:unread -category:promotions -category:social`), across all configured accounts, including unread mail beyond the currently visible list.
+- If multiple code candidates are found, Gmailer asks you to choose.
+- If no code is found, Gmailer shows a status message.
+
+## Notifications / sound / voice
+
+- Default: desktop notification + sound for each newly detected unread email.
+- No notifications for the initial backlog on first run or right after adding an account.
+- No repeat notifications for already-seen messages after restart.
+- Voice is **off by default** and announces sender only (never subject/body/codes).
+
+Settings are stored in `~/.config/gmailer/plugin-settings.json` (mode `0600`). You can edit it manually while the plugin is not running, e.g.:
+
+```json
+{
+  "soundEnabled": true,
+  "voiceEnabled": false,
+  "selectedAccount": "you@gmail.com"
+}
+```
+
+## Privacy / safety
+
+- OAuth client credentials and tokens are stored only in `~/.config/gmailer/` (not in the plugin folder/repo).
+- The helper never logs tokens, message bodies, or verification codes.
+- Email content is treated as untrusted:
+  - QML renders message text with `textFormat: Text.PlainText`
+  - no HTML rendering, no remote image loading
+  - notification text is neutralized before sending
+- No email data is passed through a shell command. External commands use argument arrays (`wl-copy`, `xdg-open`, `spd-say`, `canberra-gtk-play`).
+
+## Troubleshooting
+
+- **No accounts configured**: run `auth setup` then `auth add`.
+- **Auth errors / 403**: confirm Gmail API is enabled, OAuth consent scope includes `gmail.modify`, and the account is authorized. If the app is in Testing, tokens may expire after 7 days (set to In production).
+- **Rate limits / network errors**: the helper backs off and retries; other accounts continue syncing.
+- **No notifications**: check your desktop notification settings / Do Not Disturb; also Gmailer suppresses backlog on first seed.
+- **No sound**: `canberra-gtk-play` may be missing or the sound theme may not provide `message-new-email`.
+- **Voice not speaking**: install/configure `spd-say` (speech-dispatcher) and enable `voiceEnabled` in settings.

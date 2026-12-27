@@ -1,0 +1,1204 @@
+#!/usr/bin/env python3
+"""Gmailer helper: OAuth + Gmail polling + commands over JSON lines.
+
+Stdlib only. No network calls are made by QML; this process owns all Gmail I/O.
+
+Protocol (stdin/stdout, one JSON object per line):
+  stdin commands:
+    {"cmd":"poll"}                     # force poll now
+    {"cmd":"list_accounts"}
+    {"cmd":"mark_read","account":"a@x","id":"msgid"}
+    {"cmd":"mark_all_read"}            # all accounts, all matching unread
+    {"cmd":"open_mark_all_read","account":"a@x","id":"msgid"}
+    {"cmd":"shutdown"}
+
+  stdout events:
+    {"type":"ready","accounts":[...]}
+    {"type":"state","accounts":[{"email":...,"status":...,"error":...,"unread_count":...,"messages":[...]}]}
+    {"type":"new_mail","account":"...","message":{...}}  # only for genuinely new mail
+    {"type":"open_url","url":"..."}
+    {"type":"info","message":"..."}
+    {"type":"error","message":"..."}
+
+Security: never log tokens, bodies, or codes. Email content is treated as untrusted by UI.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import secrets
+import selectors
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+
+APP_DIR = Path(os.path.expanduser("~/.config/gmailer"))
+CONFIG_PATH = APP_DIR / "config.json"
+STATE_PATH = APP_DIR / "state.json"
+TOKENS_DIR = APP_DIR / "tokens"
+SCOPE = "https://www.googleapis.com/auth/gmail.modify"
+AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
+QUERY = "in:inbox is:unread -category:promotions -category:social"
+POLL_INTERVAL = 10.0
+REQUEST_TIMEOUT = 20
+MAX_MESSAGES = 200  # cap per account for UI/state; mark-all-read still covers all matching unread
+USER_AGENT = "omarchy-gmailer/1.0"
+
+
+def eprint(msg: str) -> None:
+    # stderr is for diagnostics; never include secrets/mail bodies/codes.
+    print(msg, file=sys.stderr, flush=True)
+
+
+def emit(obj: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def ensure_app_dir() -> None:
+    APP_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(APP_DIR, 0o700)
+    except OSError:
+        pass
+    TOKENS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(TOKENS_DIR, 0o700)
+    except OSError:
+        pass
+
+
+def _safe_write_json(path: Path, data: Any) -> None:
+    ensure_app_dir()
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except Exception:
+        return default
+
+
+def load_config() -> dict[str, Any]:
+    cfg = _read_json(CONFIG_PATH, {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cfg.setdefault("client_id", "")
+    cfg.setdefault("client_secret", "")
+    cfg.setdefault("accounts", [])  # list of {"email":...}
+    if not isinstance(cfg.get("accounts"), list):
+        cfg["accounts"] = []
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    _safe_write_json(CONFIG_PATH, cfg)
+
+
+def load_state() -> dict[str, Any]:
+    st = _read_json(STATE_PATH, {})
+    if not isinstance(st, dict):
+        st = {}
+    st.setdefault("accounts", {})  # email -> account state
+    if not isinstance(st.get("accounts"), dict):
+        st["accounts"] = {}
+    return st
+
+
+def save_state(st: dict[str, Any]) -> None:
+    _safe_write_json(STATE_PATH, st)
+
+
+def token_path(email: str) -> Path:
+    # email is used for filename; sanitize to avoid path traversal.
+    safe = "".join(c for c in email if c.isalnum() or c in ".@_-")
+    if not safe or safe != email:
+        safe = hashlib.sha256(email.encode("utf-8")).hexdigest()
+    return TOKENS_DIR / (safe + ".json")
+
+
+def load_token(email: str) -> dict[str, Any] | None:
+    data = _read_json(token_path(email), None)
+    return data if isinstance(data, dict) else None
+
+
+def save_token(email: str, token: dict[str, Any]) -> None:
+    _safe_write_json(token_path(email), token)
+
+
+def delete_token(email: str) -> None:
+    p = token_path(email)
+    try:
+        p.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def make_pkce() -> tuple[str, str]:
+    verifier = b64url(os.urandom(40))
+    challenge = b64url(hashlib.sha256(verifier.encode("ascii")).digest())
+    return verifier, challenge
+
+
+def http_json(method: str, url: str, *, params: dict[str, Any] | None = None,
+              data: dict[str, Any] | None = None, headers: dict[str, str] | None = None,
+              form: dict[str, Any] | None = None, timeout: int = REQUEST_TIMEOUT) -> dict[str, Any]:
+    if params:
+        q = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+        url = url + ("&" if "?" in url else "?") + q
+    body = None
+    req_headers = {"User-Agent": USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    if form is not None:
+        body = urllib.parse.urlencode(form).encode("utf-8")
+        req_headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif data is not None:
+        body = json.dumps(data).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        detail: Any
+        try:
+            detail = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            detail = raw.decode("utf-8", errors="replace")[:500]
+        raise ApiError(e.code, detail) from None
+    except urllib.error.URLError as e:
+        raise NetworkError(str(e.reason)) from None
+    except (TimeoutError, socket.timeout) as e:
+        raise NetworkError(str(e)) from None
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except Exception as e:
+        raise NetworkError("invalid JSON response") from e
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, detail: Any):
+        self.status = status
+        self.detail = detail
+        super().__init__(str(status))
+
+
+class NetworkError(Exception):
+    pass
+
+
+def gmail_request(method: str, path: str, token: str, *, params: dict[str, Any] | None = None,
+                  data: dict[str, Any] | None = None) -> dict[str, Any]:
+    return http_json(method, GMAIL_API + path, params=params, data=data,
+                     headers={"Authorization": f"Bearer {token}"})
+
+
+def token_is_fresh(token: dict[str, Any], skew: int = 60) -> bool:
+    exp = token.get("expires_at")
+    return isinstance(exp, (int, float)) and exp > time.time() + skew
+
+
+def refresh_access_token(cfg: dict[str, Any], token: dict[str, Any]) -> dict[str, Any]:
+    refresh = token.get("refresh_token")
+    if not refresh:
+        raise ApiError(401, "missing refresh_token")
+    client_id = cfg.get("client_id", "")
+    client_secret = cfg.get("client_secret", "")
+    if not client_id or not client_secret:
+        raise ApiError(401, "missing OAuth client credentials")
+    resp = http_json("POST", TOKEN_URL, form={
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh,
+        "grant_type": "refresh_token",
+    })
+    new = dict(token)
+    if resp.get("access_token"):
+        new["access_token"] = resp["access_token"]
+    if resp.get("refresh_token"):
+        new["refresh_token"] = resp["refresh_token"]
+    expires_in = resp.get("expires_in", 3600)
+    try:
+        new["expires_at"] = int(time.time()) + int(expires_in)
+    except Exception:
+        new["expires_at"] = int(time.time()) + 3600
+    new["scope"] = resp.get("scope", token.get("scope", SCOPE))
+    new["token_type"] = resp.get("token_type", token.get("token_type", "Bearer"))
+    return new
+
+
+def get_valid_token(cfg: dict[str, Any], email: str) -> dict[str, Any]:
+    token = load_token(email)
+    if not token:
+        raise ApiError(401, "no token; run auth add")
+    if token_is_fresh(token):
+        return token
+    refreshed = refresh_access_token(cfg, token)
+    save_token(email, refreshed)
+    return refreshed
+
+
+def gmail_get_valid(method: str, path: str, cfg: dict[str, Any], email: str, *,
+                    params: dict[str, Any] | None = None,
+                    data: dict[str, Any] | None = None) -> dict[str, Any]:
+    token = get_valid_token(cfg, email)
+    try:
+        return gmail_request(method, path, token.get("access_token", ""), params=params, data=data)
+    except ApiError as e:
+        if e.status == 401:
+            refreshed = refresh_access_token(cfg, token)
+            save_token(email, refreshed)
+            return gmail_request(method, path, refreshed.get("access_token", ""), params=params, data=data)
+        raise
+
+
+def list_message_ids(cfg: dict[str, Any], email: str, *, limit: int | None = MAX_MESSAGES) -> list[str]:
+    ids: list[str] = []
+    page_token = None
+    while True:
+        params: dict[str, Any] = {"q": QUERY, "maxResults": 100, "includeSpamTrash": "false"}
+        if page_token:
+            params["pageToken"] = page_token
+        resp = gmail_get_valid("GET", "/messages", cfg, email, params=params)
+        for m in resp.get("messages", []) or []:
+            mid = m.get("id")
+            if isinstance(mid, str):
+                ids.append(mid)
+                if limit is not None and len(ids) >= limit:
+                    return ids
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            return ids
+
+
+def get_message_metadata(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, Any] | None:
+    try:
+        resp = gmail_get_valid("GET", f"/messages/{urllib.parse.quote(msg_id, safe='')}", cfg, email,
+                               params={"format": "metadata",
+                                       "metadataHeaders": ["From", "Subject", "Date"],
+                                       "fields": "id,threadId,historyId,internalDate,labelIds,snippet,payload/headers"})
+    except ApiError as e:
+        if e.status == 404:
+            return None
+        raise
+    headers = {}
+    payload = resp.get("payload") or {}
+    for h in payload.get("headers") or []:
+        name = (h.get("name") or "").lower()
+        if name in ("from", "subject", "date"):
+            headers[name] = h.get("value") or ""
+    return {
+        "id": resp.get("id", msg_id),
+        "threadId": resp.get("threadId", ""),
+        "historyId": str(resp.get("historyId", "")),
+        "internalDate": str(resp.get("internalDate", "")),
+        "from": headers.get("from", ""),
+        "subject": headers.get("subject", ""),
+        "date": headers.get("date", ""),
+        "snippet": resp.get("snippet", "") or "",
+        "labelIds": resp.get("labelIds", []) or [],
+    }
+
+
+def fetch_messages(cfg: dict[str, Any], email: str, ids: list[str]) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    for mid in ids:
+        msg = get_message_metadata(cfg, email, mid)
+        if msg:
+            messages.append(msg)
+    # newest first by internalDate
+    def key(m: dict[str, Any]) -> int:
+        try:
+            return int(m.get("internalDate") or "0")
+        except Exception:
+            return 0
+    messages.sort(key=key, reverse=True)
+    return messages
+
+
+def gmail_profile_history_id(cfg: dict[str, Any], email: str) -> str:
+    resp = gmail_get_valid("GET", "/profile", cfg, email, params={"fields": "historyId"})
+    return str(resp.get("historyId", ""))
+
+
+def normalize_gmail_email(profile: dict[str, Any], fallback: str) -> str:
+    addr = profile.get("emailAddress")
+    if isinstance(addr, str) and addr:
+        return addr
+    return fallback
+
+
+def get_profile(cfg: dict[str, Any], email: str) -> dict[str, Any]:
+    return gmail_get_valid("GET", "/profile", cfg, email, params={"fields": "emailAddress,historyId,messagesTotal,threadsTotal"})
+
+
+def parse_from_header(value: str) -> dict[str, str]:
+    # Keep simple; do not attempt MIME decoding beyond basic safe trim.
+    value = (value or "").strip()
+    name = value
+    addr = ""
+    if "<" in value and ">" in value:
+        try:
+            name_part, rest = value.rsplit("<", 1)
+            addr = rest.split(">", 1)[0].strip()
+            name = name_part.strip().strip('"').strip("'")
+        except Exception:
+            name = value
+            addr = ""
+    if not name:
+        name = addr or value or "Unknown"
+    return {"name": name, "address": addr}
+
+
+def extract_code_candidates(text: str) -> list[str]:
+    """Return candidate verification codes (digits only) from text.
+
+    Rules:
+    - 4-8 digit codes, optionally split by a single space or hyphen in middle.
+    - Must be near code/OTP/verification/passcode words.
+    - Ignore years, prices, phone numbers.
+    """
+    if not text:
+        return []
+    lowered = text.lower()
+    keywords = ["code", "otp", "verification", "passcode", "one-time", "one time", "security code", "login code"]
+    has_keyword = any(k in lowered for k in keywords)
+    if not has_keyword:
+        return []
+
+    import re
+
+    candidates: list[str] = []
+    # Find digit groups with optional separator (single space/hyphen in middle).
+    # Prefer split forms first by scanning a combined pattern that allows 4-8 total digits.
+    for m in re.finditer(r"(?<![\d$+])(\d{4}[- ]\d{4}|\d{3}[- ]\d{3}|\d{2}[- ]\d{4}|\d{4}[- ]\d{2}|\d{3}[- ]\d{2}|\d{2}[- ]\d{3}|\d{4,8})(?![\d%])", text):
+        raw = m.group(1)
+        digits = re.sub(r"[- ]", "", raw)
+        if not (4 <= len(digits) <= 8) or not digits.isdigit():
+            continue
+        start, end = m.span(1)
+        before = text[max(0, start - 24):start]
+        after = text[end:end + 24]
+        context = (before + " " + after).lower()
+
+        # Ignore prices / decimals / percentages.
+        if "$" in before[-2:] or "€" in before[-2:] or "£" in before[-2:]:
+            continue
+        if "%" in after[:2]:
+            continue
+        if "." in before[-1:] or "," in before[-1:]:
+            continue
+
+        # Ignore phone-like contexts.
+        phone_markers = ["tel", "phone", "call", "+", "fax"]
+        if any(p in context for p in phone_markers):
+            continue
+        # Ignore if adjacent to more phone digits/punctuation patterns.
+        if re.search(r"[+()\-\s]\d{2,}[-\s()]+\d", context) and len(digits) >= 6:
+            # could still be OTP split; only skip when '+' or 'tel/phone/call' already handled.
+            pass
+
+        # Ignore years (1900-2099) unless explicitly very code-like nearby.
+        if len(digits) == 4:
+            try:
+                year = int(digits)
+            except Exception:
+                year = -1
+            if 1900 <= year <= 2099:
+                near = (text[max(0, start-16):start] + " " + text[end:end+16]).lower()
+                if not re.search(r"\b(code|otp|pin|passcode|verification|is|:)", near):
+                    continue
+                # common false positive: "in 2024", "© 2024"
+                if re.search(r"\b(in|since|year|copyright|©)\s*$", text[max(0,start-20):start].lower()):
+                    continue
+
+        # Prefer candidates near keywords; compute proximity.
+        nearest = None
+        for k in keywords:
+            pos = lowered.find(k)
+            while pos != -1:
+                # distance from keyword to match
+                dist = min(abs(start - pos), abs(pos - end))
+                if nearest is None or dist < nearest:
+                    nearest = dist
+                pos = lowered.find(k, pos + 1)
+        if nearest is None:
+            continue
+        # Within a reasonable window.
+        if nearest > 120:
+            continue
+
+        candidates.append(digits)
+
+    # Deduplicate preserving order.
+    seen = set()
+    out = []
+    for c in candidates:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
+
+
+def copy_to_clipboard(text: str) -> tuple[bool, str]:
+    # Use wl-copy through stdin; argument array, no shell.
+    try:
+        import subprocess
+        p = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE)
+        assert p.stdin is not None
+        p.stdin.write(text.encode("utf-8"))
+        p.stdin.close()
+        rc = p.wait(timeout=5)
+        if rc == 0:
+            return True, ""
+        return False, f"wl-copy exited with {rc}"
+    except FileNotFoundError:
+        return False, "wl-copy not found"
+    except Exception as e:
+        return False, str(e)
+
+
+class OAuthCallbackHandler(BaseHTTPRequestHandler):
+    server_version = "GmailerOAuth/1.0"
+
+    def do_GET(self):  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/callback":
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"Not found")
+            return
+        qs = urllib.parse.parse_qs(parsed.query)
+        self.server.oauth_result = {k: v[0] for k, v in qs.items() if v}  # type: ignore[attr-defined]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"<html><body><h3>Gmailer authorized.</h3>You can close this window.</body></html>")
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+
+def run_oauth_flow(cfg: dict[str, Any]) -> dict[str, Any]:
+    client_id = cfg.get("client_id", "")
+    client_secret = cfg.get("client_secret", "")
+    if not client_id or not client_secret:
+        raise RuntimeError("Missing client_id/client_secret. Run: gmailer.py auth setup")
+
+    verifier, challenge = make_pkce()
+    state = b64url(os.urandom(24))
+
+    # Bind ephemeral loopback port.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(5)
+    port = sock.getsockname()[1]
+    redirect_uri = f"http://127.0.0.1:{port}/callback"
+
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": SCOPE,
+        "access_type": "offline",
+        "prompt": "consent",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": state,
+    }
+    auth_url = AUTH_URL + "?" + urllib.parse.urlencode(params)
+
+    httpd = HTTPServer(("127.0.0.1", port), OAuthCallbackHandler, bind_and_activate=False)
+    httpd.socket = sock
+    httpd.server_bind = lambda: None  # already bound
+    httpd.server_activate = lambda: None
+    httpd.oauth_result = None  # type: ignore[attr-defined]
+    httpd.timeout = 300
+
+    print(f"Opening browser for Google authorization...\nIf it does not open, visit:\n{auth_url}\n")
+    try:
+        webbrowser.open(auth_url, new=1, autoraise=True)
+    except Exception:
+        pass
+
+    deadline = time.time() + 300
+    while time.time() < deadline:
+        httpd.handle_request()
+        result = getattr(httpd, "oauth_result", None)
+        if result:
+            break
+    else:
+        raise RuntimeError("OAuth timed out waiting for callback")
+
+    result = getattr(httpd, "oauth_result", None) or {}
+    if result.get("state") != state:
+        raise RuntimeError("OAuth state mismatch")
+    if "error" in result:
+        raise RuntimeError(f"OAuth error: {result.get('error')}")
+    code = result.get("code")
+    if not code:
+        raise RuntimeError("OAuth callback missing code")
+
+    token = http_json("POST", TOKEN_URL, form={
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "code": code,
+        "code_verifier": verifier,
+        "grant_type": "authorization_code",
+        "redirect_uri": redirect_uri,
+    })
+    if "expires_in" in token:
+        try:
+            token["expires_at"] = int(time.time()) + int(token["expires_in"])
+        except Exception:
+            token["expires_at"] = int(time.time()) + 3600
+    return token
+
+
+def cmd_auth_setup(args: argparse.Namespace) -> int:
+    ensure_app_dir()
+    cfg = load_config()
+    client_id = args.client_id
+    client_secret = args.client_secret
+    if not client_id:
+        client_id = input("Google OAuth client_id: ").strip()
+    if not client_secret:
+        client_secret = input("Google OAuth client_secret: ").strip()
+    if not client_id or not client_secret:
+        print("client_id and client_secret are required", file=sys.stderr)
+        return 2
+    cfg["client_id"] = client_id
+    cfg["client_secret"] = client_secret
+    save_config(cfg)
+    print(f"Saved OAuth client config to {CONFIG_PATH}")
+    return 0
+
+
+def cmd_auth_add(args: argparse.Namespace) -> int:
+    ensure_app_dir()
+    cfg = load_config()
+    if not cfg.get("client_id") or not cfg.get("client_secret"):
+        print("Missing OAuth client config. Run: gmailer.py auth setup", file=sys.stderr)
+        return 2
+    token = run_oauth_flow(cfg)
+    # Resolve actual account email.
+    access = token.get("access_token", "")
+    profile = gmail_request("GET", "/profile", access, params={"fields": "emailAddress,historyId"})
+    email = normalize_gmail_email(profile, "")
+    if not email:
+        print("Could not determine account email from Gmail profile", file=sys.stderr)
+        return 2
+    save_token(email, token)
+    accounts = cfg.setdefault("accounts", [])
+    if not any(isinstance(a, dict) and a.get("email") == email for a in accounts):
+        accounts.append({"email": email})
+        save_config(cfg)
+    # Mark state as needing initial seed without notifications.
+    st = load_state()
+    acct = st.setdefault("accounts", {}).setdefault(email, {})
+    acct["needs_initial_seed"] = True
+    acct.pop("last_error", None)
+    save_state(st)
+    print(f"Authorized {email}")
+    return 0
+
+
+def cmd_auth_remove(args: argparse.Namespace) -> int:
+    ensure_app_dir()
+    cfg = load_config()
+    email = args.email
+    cfg["accounts"] = [a for a in cfg.get("accounts", []) if not (isinstance(a, dict) and a.get("email") == email)]
+    save_config(cfg)
+    delete_token(email)
+    st = load_state()
+    st.get("accounts", {}).pop(email, None)
+    save_state(st)
+    print(f"Removed {email}")
+    return 0
+
+
+def cmd_auth_list(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    accounts = [a.get("email") for a in cfg.get("accounts", []) if isinstance(a, dict) and a.get("email")]
+    for a in accounts:
+        print(a)
+    return 0
+
+
+class AccountRuntime:
+    def __init__(self, email: str):
+        self.email = email
+        self.status = "idle"  # idle|ok|auth_error|error|backoff
+        self.error = ""
+        self.backoff_until = 0.0
+        self.backoff_seconds = 0.0
+        self.history_id: str = ""
+        self.messages: list[dict[str, Any]] = []
+        self.unread_ids: set[str] = set()
+        self.known_ids: set[str] = set()  # ids seen by this runtime (for notification suppression logic)
+        self.seeded = False
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "email": self.email,
+            "status": self.status,
+            "error": self.error,
+            "unreadCount": len(self.messages),
+            "messages": self.messages,
+        }
+
+
+def account_state(st: dict[str, Any], email: str) -> dict[str, Any]:
+    accounts = st.setdefault("accounts", {})
+    acct = accounts.setdefault(email, {})
+    if not isinstance(acct, dict):
+        acct = {}
+        accounts[email] = acct
+    acct.setdefault("historyId", "")
+    acct.setdefault("knownIds", [])
+    acct.setdefault("seeded", False)
+    return acct
+
+
+def persist_account_runtime(st: dict[str, Any], rt: AccountRuntime) -> None:
+    acct = account_state(st, rt.email)
+    acct["historyId"] = rt.history_id
+    # Keep bounded known ids.
+    known = list(rt.known_ids)
+    if len(known) > 2000:
+        known = known[-2000:]
+    acct["knownIds"] = known
+    acct["seeded"] = rt.seeded
+    acct["lastStatus"] = rt.status
+    if rt.error:
+        acct["lastError"] = rt.error
+    else:
+        acct.pop("lastError", None)
+
+
+def load_runtime_from_state(st: dict[str, Any], email: str) -> AccountRuntime:
+    rt = AccountRuntime(email)
+    acct = account_state(st, email)
+    rt.history_id = str(acct.get("historyId") or "")
+    known = acct.get("knownIds") or []
+    if isinstance(known, list):
+        rt.known_ids = {x for x in known if isinstance(x, str)}
+    rt.seeded = bool(acct.get("seeded"))
+    return rt
+
+
+def should_notify_new_mail(acct_state: dict[str, Any], msg_id: str, *, initial_seed: bool) -> bool:
+    # No notifications for backlog on first run or after adding an account, and no repeats after restart.
+    if initial_seed:
+        return False
+    known = acct_state.get("knownIds") or []
+    if isinstance(known, list) and msg_id in known:
+        return False
+    if acct_state.get("notifiedIds") and isinstance(acct_state.get("notifiedIds"), list):
+        if msg_id in acct_state["notifiedIds"]:
+            return False
+    # If never seeded before, suppress.
+    if not acct_state.get("seeded"):
+        return False
+    return True
+
+
+def mark_notified(st: dict[str, Any], email: str, msg_id: str) -> None:
+    acct = account_state(st, email)
+    n = acct.get("notifiedIds")
+    if not isinstance(n, list):
+        n = []
+    if msg_id not in n:
+        n.append(msg_id)
+    if len(n) > 2000:
+        n = n[-2000:]
+    acct["notifiedIds"] = n
+
+
+def collect_new_ids(old_ids: set[str], new_ids: list[str]) -> list[str]:
+    return [mid for mid in new_ids if mid not in old_ids]
+
+
+def full_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntime) -> list[dict[str, Any]]:
+    """Full resync. Returns list of newly discovered message dicts eligible for notification evaluation."""
+    ids = list_message_ids(cfg, rt.email)
+    old_ids = set(rt.unread_ids)
+    messages = fetch_messages(cfg, rt.email, ids)
+    rt.messages = messages
+    rt.unread_ids = {m.get("id", "") for m in messages if m.get("id")}
+    try:
+        rt.history_id = gmail_profile_history_id(cfg, rt.email)
+    except Exception:
+        # keep old history id if profile fails; next poll may full sync again.
+        pass
+
+    acct = account_state(st, rt.email)
+    initial_seed = bool(acct.get("needs_initial_seed")) or not bool(acct.get("seeded"))
+    new_msgs = [m for m in messages if m.get("id") in collect_new_ids(old_ids, [m.get("id", "") for m in messages])]
+
+    # Update known IDs.
+    for m in messages:
+        mid = m.get("id")
+        if isinstance(mid, str) and mid:
+            rt.known_ids.add(mid)
+
+    # On initial seed, mark all currently unread as known/notified-suppressed by setting seeded and clearing flag.
+    if initial_seed:
+        acct["needs_initial_seed"] = False
+        rt.seeded = True
+        # also mark as known to avoid repeats across restart edge cases
+        for mid in rt.unread_ids:
+            mark_notified(st, rt.email, mid)
+        persist_account_runtime(st, rt)
+        return []
+
+    rt.seeded = True
+    eligible = []
+    for m in new_msgs:
+        mid = m.get("id", "")
+        if isinstance(mid, str) and mid and should_notify_new_mail(acct, mid, initial_seed=False):
+            eligible.append(m)
+    persist_account_runtime(st, rt)
+    return eligible
+
+
+def history_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntime) -> list[dict[str, Any]]:
+    """Incremental sync using history.list. Falls back to full sync on expired/invalid history."""
+    if not rt.history_id:
+        return full_sync_account(cfg, st, rt)
+    page_token = None
+    changed = False
+    new_history_id = rt.history_id
+    try:
+        while True:
+            params: dict[str, Any] = {"startHistoryId": rt.history_id, "maxResults": 100}
+            if page_token:
+                params["pageToken"] = page_token
+            resp = gmail_get_valid("GET", "/history", cfg, rt.email, params=params)
+            if resp.get("historyId"):
+                new_history_id = str(resp["historyId"])
+            if resp.get("history"):
+                changed = True
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        if new_history_id != rt.history_id:
+            # History advanced; refetch unread IDs to be safe/correct.
+            changed = True
+    except ApiError as e:
+        # historyId too old/invalid -> full resync
+        msg = str(e.detail)
+        if e.status == 404 or e.status == 400:
+            return full_sync_account(cfg, st, rt)
+        raise
+
+    if not changed:
+        # Still update history id if advanced.
+        rt.history_id = new_history_id
+        acct = account_state(st, rt.email)
+        # First run/add should never notify backlog; but if we somehow weren't seeded, seed now via full sync result.
+        if bool(acct.get("needs_initial_seed")) or not bool(acct.get("seeded")):
+            return full_sync_account(cfg, st, rt)
+        persist_account_runtime(st, rt)
+        return []
+
+    # Changes happened; simplest correct approach is to re-fetch unread IDs (bounded) and diff.
+    old_ids = set(rt.unread_ids)
+    ids = list_message_ids(cfg, rt.email)
+    # Fetch metadata only for messages we don't already have; keep existing objects for stable display.
+    existing = {m.get("id"): m for m in rt.messages if isinstance(m.get("id"), str)}
+    messages: list[dict[str, Any]] = []
+    for mid in ids:
+        if mid in existing:
+            messages.append(existing[mid])
+        else:
+            msg = get_message_metadata(cfg, rt.email, mid)
+            if msg:
+                messages.append(msg)
+    def key(m: dict[str, Any]) -> int:
+        try:
+            return int(m.get("internalDate") or "0")
+        except Exception:
+            return 0
+    messages.sort(key=key, reverse=True)
+    rt.messages = messages
+    rt.unread_ids = {m.get("id", "") for m in messages if m.get("id")}
+    rt.history_id = new_history_id
+
+    acct = account_state(st, rt.email)
+    initial_seed = bool(acct.get("needs_initial_seed")) or not bool(acct.get("seeded"))
+    new_msgs = [m for m in messages if isinstance(m.get("id"), str) and m["id"] in collect_new_ids(old_ids, [m.get("id", "") for m in messages])]
+    for m in messages:
+        mid = m.get("id")
+        if isinstance(mid, str) and mid:
+            rt.known_ids.add(mid)
+
+    if initial_seed:
+        acct["needs_initial_seed"] = False
+        rt.seeded = True
+        for mid in rt.unread_ids:
+            mark_notified(st, rt.email, mid)
+        persist_account_runtime(st, rt)
+        return []
+
+    rt.seeded = True
+    eligible = []
+    for m in new_msgs:
+        mid = m.get("id", "")
+        if isinstance(mid, str) and mid and should_notify_new_mail(acct, mid, initial_seed=False):
+            eligible.append(m)
+    persist_account_runtime(st, rt)
+    return eligible
+
+
+def gmail_open_url(email: str, msg_id: str) -> str:
+    # authuser selects the right account; #all/<id> opens the message in Gmail.
+    return "https://mail.google.com/mail/?authuser=" + urllib.parse.quote(email, safe="@.") + "#all/" + urllib.parse.quote(msg_id, safe="")
+
+
+def mark_message_read(cfg: dict[str, Any], email: str, msg_id: str) -> None:
+    gmail_get_valid("POST", f"/messages/{urllib.parse.quote(msg_id, safe='')}/modify", cfg, email,
+                    data={"removeLabelIds": ["UNREAD"]})
+
+
+def mark_messages_read(cfg: dict[str, Any], email: str, ids: list[str]) -> None:
+    # batchModify supports up to 1000 ids.
+    for i in range(0, len(ids), 1000):
+        chunk = ids[i:i + 1000]
+        if not chunk:
+            continue
+        gmail_get_valid("POST", "/messages/batchModify", cfg, email,
+                        data={"ids": chunk, "removeLabelIds": ["UNREAD"]})
+
+
+def mark_all_read_all_accounts(cfg: dict[str, Any], runtimes: dict[str, AccountRuntime]) -> dict[str, str]:
+    errors: dict[str, str] = {}
+    for email, rt in runtimes.items():
+        try:
+            ids = list_message_ids(cfg, email, limit=None)
+            if ids:
+                mark_messages_read(cfg, email, ids)
+            rt.messages = []
+            rt.unread_ids = set()
+            rt.status = "ok"
+            rt.error = ""
+            rt.backoff_until = 0
+            rt.backoff_seconds = 0
+            try:
+                rt.history_id = gmail_profile_history_id(cfg, email)
+            except Exception:
+                pass
+        except ApiError as e:
+            errors[email] = f"API error {e.status}"
+            rt.status = "auth_error" if e.status in (401, 403) else "error"
+            rt.error = errors[email]
+        except NetworkError:
+            errors[email] = "Network error"
+            rt.status = "error"
+            rt.error = errors[email]
+        except Exception:
+            errors[email] = "Unexpected error"
+            rt.status = "error"
+            rt.error = errors[email]
+    return errors
+
+
+def format_api_error(e: ApiError) -> str:
+    if e.status == 401:
+        return "Authorization required"
+    if e.status == 403:
+        return "Gmail API access denied (403)"
+    if e.status == 429:
+        return "Rate limited (429)"
+    if e.status >= 500:
+        return f"Gmail server error ({e.status})"
+    return f"API error ({e.status})"
+
+
+def sync_one_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntime) -> list[dict[str, Any]]:
+    now = time.time()
+    if rt.backoff_until and now < rt.backoff_until:
+        return []
+    try:
+        new_msgs = history_sync_account(cfg, st, rt)
+        rt.status = "ok"
+        rt.error = ""
+        rt.backoff_until = 0
+        rt.backoff_seconds = 0
+        return new_msgs
+    except ApiError as e:
+        # Back off on 403/429; also 5xx.
+        rt.error = format_api_error(e)
+        rt.status = "auth_error" if e.status in (401,) else "error"
+        if e.status in (403, 429, 500, 502, 503, 504):
+            rt.backoff_seconds = min(max(30.0, rt.backoff_seconds * 2 if rt.backoff_seconds else 30.0), 300.0)
+            rt.backoff_until = time.time() + rt.backoff_seconds
+            rt.status = "backoff"
+        return []
+    except NetworkError:
+        rt.error = "Network error"
+        rt.status = "backoff"
+        rt.backoff_seconds = min(max(10.0, rt.backoff_seconds * 2 if rt.backoff_seconds else 10.0), 120.0)
+        rt.backoff_until = time.time() + rt.backoff_seconds
+        return []
+    except Exception:
+        rt.error = "Unexpected error"
+        rt.status = "error"
+        return []
+
+
+def build_state_payload(runtimes: dict[str, AccountRuntime]) -> dict[str, Any]:
+    accounts = [runtimes[k].to_public() for k in sorted(runtimes.keys())]
+    total = sum(len(runtimes[k].messages) for k in runtimes)
+    return {"type": "state", "accounts": accounts, "totalUnread": total}
+
+
+def configured_account_emails(cfg: dict[str, Any]) -> list[str]:
+    out = []
+    for a in cfg.get("accounts", []) or []:
+        if isinstance(a, dict) and isinstance(a.get("email"), str) and a.get("email"):
+            out.append(a["email"])
+    # Deduplicate preserving order.
+    seen = set()
+    res = []
+    for e in out:
+        if e not in seen:
+            seen.add(e)
+            res.append(e)
+    return res
+
+
+def daemon_loop() -> int:
+    ensure_app_dir()
+    cfg = load_config()
+    st = load_state()
+
+    runtimes: dict[str, AccountRuntime] = {}
+    for email in configured_account_emails(cfg):
+        runtimes[email] = load_runtime_from_state(st, email)
+
+    emit({"type": "ready", "accounts": list(runtimes.keys())})
+    emit(build_state_payload(runtimes))
+
+    last_poll = 0.0
+    sel = selectors.DefaultSelector()
+    sel.register(sys.stdin, selectors.EVENT_READ)
+
+    def reload_config_and_runtimes() -> None:
+        nonlocal cfg
+        cfg = load_config()
+        emails = configured_account_emails(cfg)
+        # add new
+        for email in emails:
+            if email not in runtimes:
+                runtimes[email] = load_runtime_from_state(st, email)
+                runtimes[email].seeded = bool(account_state(st, email).get("seeded"))
+        # remove deleted
+        for email in list(runtimes.keys()):
+            if email not in emails:
+                runtimes.pop(email, None)
+
+    def do_poll(force: bool = False) -> None:
+        nonlocal last_poll, st
+        reload_config_and_runtimes()
+        now = time.time()
+        if not force and (now - last_poll) < POLL_INTERVAL:
+            return
+        last_poll = now
+        changed_any = False
+        for email, rt in list(runtimes.items()):
+            before = (rt.status, rt.error, [m.get("id") for m in rt.messages])
+            new_msgs = sync_one_account(cfg, st, rt)
+            after = (rt.status, rt.error, [m.get("id") for m in rt.messages])
+            if before != after or new_msgs:
+                changed_any = True
+            for m in new_msgs:
+                mid = m.get("id")
+                if isinstance(mid, str) and mid:
+                    mark_notified(st, email, mid)
+                    persist_account_runtime(st, rt)
+                    emit({"type": "new_mail", "account": email, "message": m})
+        if changed_any:
+            save_state(st)
+            emit(build_state_payload(runtimes))
+        else:
+            # still save state occasionally? no.
+            pass
+
+    # Initial poll immediately (seed happens here, no notifications for backlog/add due to state flags).
+    do_poll(force=True)
+
+    pending_line = ""
+    while True:
+        timeout = 0.5
+        # Wake when next poll due.
+        now = time.time()
+        due = max(0.0, POLL_INTERVAL - (now - last_poll))
+        timeout = min(timeout, due)
+        events = sel.select(timeout=timeout)
+        if events:
+            for key, _ in events:
+                if key.fileobj is sys.stdin:
+                    chunk = sys.stdin.readline()
+                    if chunk == "":
+                        return 0
+                    pending_line = chunk.strip()
+                    if not pending_line:
+                        pending_line = ""
+                        continue
+                    try:
+                        cmd = json.loads(pending_line)
+                    except Exception:
+                        emit({"type": "error", "message": "invalid command"})
+                        continue
+                    if not isinstance(cmd, dict):
+                        emit({"type": "error", "message": "invalid command"})
+                        continue
+                    action = cmd.get("cmd")
+                    if action == "shutdown":
+                        save_state(st)
+                        return 0
+                    elif action == "poll":
+                        do_poll(force=True)
+                    elif action == "list_accounts":
+                        reload_config_and_runtimes()
+                        emit({"type": "accounts", "accounts": list(runtimes.keys())})
+                    elif action == "mark_read":
+                        email = cmd.get("account")
+                        msg_id = cmd.get("id")
+                        if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
+                            try:
+                                mark_message_read(cfg, email, msg_id)
+                                rt = runtimes[email]
+                                rt.messages = [m for m in rt.messages if m.get("id") != msg_id]
+                                rt.unread_ids.discard(msg_id)
+                                rt.status = "ok"
+                                rt.error = ""
+                                try:
+                                    rt.history_id = gmail_profile_history_id(cfg, email)
+                                except Exception:
+                                    pass
+                                persist_account_runtime(st, rt)
+                                save_state(st)
+                                emit(build_state_payload(runtimes))
+                            except ApiError as e:
+                                runtimes[email].status = "auth_error" if e.status == 401 else "error"
+                                runtimes[email].error = format_api_error(e)
+                                emit(build_state_payload(runtimes))
+                            except NetworkError:
+                                runtimes[email].status = "error"
+                                runtimes[email].error = "Network error"
+                                emit(build_state_payload(runtimes))
+                        else:
+                            emit({"type": "error", "message": "unknown account or message"})
+                    elif action == "mark_all_read":
+                        reload_config_and_runtimes()
+                        errors = mark_all_read_all_accounts(cfg, runtimes)
+                        for email, rt in runtimes.items():
+                            persist_account_runtime(st, rt)
+                        save_state(st)
+                        emit(build_state_payload(runtimes))
+                        if errors:
+                            emit({"type": "info", "message": "Some accounts could not be fully marked read"})
+                    elif action == "open_mark_all_read":
+                        email = cmd.get("account")
+                        msg_id = cmd.get("id")
+                        if isinstance(email, str) and isinstance(msg_id, str):
+                            emit({"type": "open_url", "url": gmail_open_url(email, msg_id)})
+                        reload_config_and_runtimes()
+                        errors = mark_all_read_all_accounts(cfg, runtimes)
+                        for eaddr, rt in runtimes.items():
+                            persist_account_runtime(st, rt)
+                        save_state(st)
+                        emit(build_state_payload(runtimes))
+                        if errors:
+                            emit({"type": "info", "message": "Opened message, but some accounts could not be fully marked read"})
+                    elif action == "copy_code":
+                        # optional: helper can compute candidates; UI also can. Kept for completeness.
+                        text = cmd.get("text") if isinstance(cmd.get("text"), str) else ""
+                        candidates = extract_code_candidates(text)
+                        emit({"type": "code_candidates", "candidates": candidates})
+                    else:
+                        emit({"type": "error", "message": "unknown command"})
+        else:
+            # timeout -> poll if due
+            if time.time() - last_poll >= POLL_INTERVAL:
+                do_poll(force=True)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="gmailer.py")
+    sub = parser.add_subparsers(dest="top")
+
+    auth = sub.add_parser("auth", help="Manage Gmail accounts/auth")
+    auth_sub = auth.add_subparsers(dest="auth_cmd")
+
+    setup = auth_sub.add_parser("setup", help="Save Google OAuth Desktop client credentials")
+    setup.add_argument("--client-id")
+    setup.add_argument("--client-secret")
+    setup.set_defaults(func=cmd_auth_setup)
+
+    add = auth_sub.add_parser("add", help="Authorize a Gmail account")
+    add.set_defaults(func=cmd_auth_add)
+
+    remove = auth_sub.add_parser("remove", help="Remove an authorized account")
+    remove.add_argument("email")
+    remove.set_defaults(func=cmd_auth_remove)
+
+    ls = auth_sub.add_parser("list", help="List configured accounts")
+    ls.set_defaults(func=cmd_auth_list)
+
+    run = sub.add_parser("run", help="Run daemon (JSONL stdio)")
+    run.set_defaults(func=lambda _a: daemon_loop())
+
+    args = parser.parse_args(argv)
+    if hasattr(args, "func"):
+        return int(args.func(args))
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
