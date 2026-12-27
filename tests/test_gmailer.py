@@ -245,7 +245,7 @@ class GmailerTests(unittest.TestCase):
         self.assertIn("m2", fake.batch_modified[0]["ids"])
         # must not overwrite helper/daemon state file
         self.assertEqual(gmailer.load_state(), state_before)
-        self.assertTrue(any("Marked all unread" in b for _, b in infos))
+        self.assertEqual(infos, [])
 
     def test_notify_click_one_code_copies_without_marking_read(self):
         fake = FakeApi()
@@ -782,20 +782,60 @@ class GmailerTests(unittest.TestCase):
         st = {"accounts": {"a@example.com": {"needs_initial_seed": True, "seeded": False,
                                              "historyId": "", "knownIds": []}}}
         rt = gmailer.load_runtime_from_state(st, "a@example.com")
-        gmailer.full_sync_account(cfg, st, rt)
-        self.assertEqual(fake.history_calls, [])
-
-        # Idle poll: should only call /history, never /profile or per-message
-        # metadata for the existing unread list.
         calls = []
         def tracking(method, path, cfg_, email_, params=None, data=None):
             calls.append((method, path))
             return fake.handler(method, path, cfg_, email_, params, data)
         gmailer.gmail_get_valid = tracking
+
+        # First poll on a fresh runtime hydrates unread messages once.
+        result = gmailer.sync_one_account(cfg, st, rt)
+        self.assertEqual(result, [])
+        self.assertEqual(len(rt.messages), 2)
+        self.assertTrue(rt.messages_loaded)
+        self.assertEqual([p for _, p in calls], ["/messages", "/messages/m2", "/messages/m1", "/profile"])
+
+        # Idle poll: should only call /history, never /profile or per-message
+        # metadata for the existing unread list.
+        calls.clear()
         result = gmailer.sync_one_account(cfg, st, rt)
         self.assertEqual(result, [])
         self.assertEqual([p for _, p in calls], ["/history"])
         self.assertEqual(rt.status, "ok")
+
+    def test_restart_hydrates_unread_without_notification_burst(self):
+        fake = FakeApi()
+        orig = gmailer.gmail_get_valid
+        gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        st = {"accounts": {"a@example.com": {"needs_initial_seed": True, "seeded": False,
+                                             "historyId": "", "knownIds": [], "notifiedIds": []}}}
+        rt = gmailer.load_runtime_from_state(st, "a@example.com")
+        gmailer.full_sync_account(cfg, st, rt)
+        fake.history_calls.clear()
+
+        # Simulate helper restart: state has historyId + knownIds, runtime is fresh.
+        rt2 = gmailer.load_runtime_from_state(st, "a@example.com")
+        new_msgs = gmailer.sync_one_account(cfg, st, rt2)
+        self.assertEqual(new_msgs, [])
+        self.assertEqual({m["id"] for m in rt2.messages}, set(fake.list_ids))
+        self.assertEqual(rt2.status, "ok")
+
+    def test_startup_notify_enabled_defaults_true_and_respects_setting(self):
+        orig = gmailer.load_ui_settings
+        gmailer.load_ui_settings = lambda: {}
+        self.addCleanup(setattr, gmailer, "load_ui_settings", orig)
+        self.assertTrue(gmailer.startup_notify_enabled())
+        gmailer.load_ui_settings = lambda: {"notifyOnStartupUnread": False}
+        self.assertFalse(gmailer.startup_notify_enabled())
+        gmailer.load_ui_settings = lambda: {"notifyOnStartupUnread": "off"}
+        self.assertFalse(gmailer.startup_notify_enabled())
+
+    def test_codes_from_full_message(self):
+        self.assertEqual(gmailer.codes_from_full_message(None), [])
+        self.assertEqual(gmailer.codes_from_full_message({"subject": "Code 123456"}), ["123456"])
 
     def test_codes_and_full_message_returns_both(self):
         fake = FakeApi()

@@ -162,6 +162,23 @@ def load_state() -> dict[str, Any]:
     return st
 
 
+STARTUP_NOTIFY_LIMIT = 5
+
+
+def load_ui_settings() -> dict[str, Any]:
+    data = _read_json(STATE_DIR / "plugin-settings.json", {})
+    return data if isinstance(data, dict) else {}
+
+
+def startup_notify_enabled() -> bool:
+    val = load_ui_settings().get("notifyOnStartupUnread", True)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
 def save_state(st: dict[str, Any]) -> None:
     _safe_write_json(STATE_PATH, st)
 
@@ -1416,15 +1433,21 @@ def get_message_full(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, 
     }
 
 
-def codes_and_full_message(cfg: dict[str, Any], email: str, msg_id: str) -> tuple[list[str], dict[str, Any] | None]:
-    msg = get_message_full(cfg, email, msg_id)
+def codes_from_full_message(msg: dict[str, Any] | None) -> list[str]:
     if not msg:
-        return [], None
+        return []
     haystack = (msg.get("subject") or "") + "\n" + (msg.get("bodyText") or "")
     # Fallback to snippet only if body extraction yielded nothing at all.
     if not (msg.get("bodyText") or "").strip():
         haystack = (msg.get("subject") or "") + "\n" + (msg.get("snippet") or "")
-    return extract_code_candidates(haystack), msg
+    return extract_code_candidates(haystack)
+
+
+def codes_and_full_message(cfg: dict[str, Any], email: str, msg_id: str) -> tuple[list[str], dict[str, Any] | None]:
+    msg = get_message_full(cfg, email, msg_id)
+    if not msg:
+        return [], None
+    return codes_from_full_message(msg), msg
 
 
 def codes_for_message(cfg: dict[str, Any], email: str, msg_id: str) -> list[str]:
@@ -1847,7 +1870,6 @@ def cmd_notify_click(args: argparse.Namespace) -> int:
     if errors:
         _notify_error("Gmailer", "Could not mark all mail as read")
         return 1
-    _notify_info("Gmailer", "Marked all unread mail as read")
     return 0
 
 
@@ -1890,6 +1912,7 @@ class AccountRuntime:
         self.known_ids: set[str] = set()  # ids seen by this runtime (for notification suppression logic)
         self.seeded = False
         self.last_internal_date: str = ""
+        self.messages_loaded = False  # False until first full hydration of unread messages
 
     def to_public(self) -> dict[str, Any]:
         count = len(self.messages)
@@ -2026,7 +2049,8 @@ def collect_new_ids(old_ids: set[str], new_ids: list[str]) -> list[str]:
     return [mid for mid in new_ids if mid not in old_ids]
 
 
-def full_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntime) -> list[dict[str, Any]]:
+def full_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntime,
+                      suppress_notifications: bool = False) -> list[dict[str, Any]]:
     """Full resync. Returns list of newly discovered message dicts eligible for notification evaluation."""
     ids = list_message_ids(cfg, rt.email)
     old_ids = set(rt.unread_ids)
@@ -2055,7 +2079,7 @@ def full_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntim
         pass
 
     acct = account_state(st, rt.email)
-    initial_seed = bool(acct.get("needs_initial_seed")) or not bool(acct.get("seeded"))
+    initial_seed = bool(acct.get("needs_initial_seed")) or not bool(acct.get("seeded")) or suppress_notifications
     new_msgs = [m for m in messages if m.get("id") in collect_new_ids(old_ids, [m.get("id", "") for m in messages])]
 
     # Update known IDs.
@@ -2267,10 +2291,18 @@ def sync_one_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntime
     if rt.backoff_until and now < rt.backoff_until:
         return []
     try:
-        # Incremental history sync; falls back to full sync when history is
-        # missing or expired. Avoids re-fetching metadata for every unread
-        # message on every 10s poll, which wastes quota and delays previews.
-        new_msgs = history_sync_account(cfg, st, rt)
+        # state.json persists only IDs/historyId, not message metadata. A fresh
+        # runtime must hydrate the current unread list once (without notifying
+        # about backlog) before incremental history polling can take over.
+        # Otherwise a restart with no new history leaves the panel empty.
+        if not rt.messages_loaded:
+            new_msgs = full_sync_account(cfg, st, rt, suppress_notifications=True)
+            rt.messages_loaded = True
+        else:
+            # Incremental history sync; falls back to full sync when history is
+            # missing or expired. Avoids re-fetching metadata for every unread
+            # message on every 10s poll, which wastes quota and delays previews.
+            new_msgs = history_sync_account(cfg, st, rt)
         rt.status = "ok"
         rt.error = ""
         rt.backoff_until = 0
@@ -2419,6 +2451,30 @@ def daemon_loop() -> int:
 
     # Initial poll immediately (seed happens here, no notifications for backlog/add due to state flags).
     do_poll(force=True)
+
+    # Notify about currently unread mail once on startup/restart so an existing
+    # unread message isn't invisible until the next mail arrives. QML dedupes by
+    # account+id for the session, and no state watermarks are changed here.
+    if startup_notify_enabled():
+        for email, rt in sorted(runtimes.items()):
+            if rt.status != "ok":
+                continue
+            for m in rt.messages[:STARTUP_NOTIFY_LIMIT]:
+                mid = m.get("id")
+                if not isinstance(mid, str) or not mid:
+                    continue
+                ck = (email, mid)
+                msg = body_cache.get(ck)
+                if msg is None:
+                    try:
+                        msg = get_message_full(cfg, email, mid)
+                        if msg is not None:
+                            cache_full_message(email, mid, msg)
+                    except Exception:
+                        msg = None
+                m_out = dict(m)
+                m_out["clickAction"] = code_action_from_codes(codes_from_full_message(msg))
+                emit({"type": "new_mail", "account": email, "message": m_out})
 
     pending_line = ""
     while True:

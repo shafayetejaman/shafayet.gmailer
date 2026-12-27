@@ -184,10 +184,12 @@ Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mo
   "voiceEnabled": false,
   "selectedAccount": "you@gmail.com",
   "previewFontSize": 15,
-  "uiFontSize": 15
+  "uiFontSize": 15,
+  "notifyOnStartupUnread": true
 }
 ```
 
+- `notifyOnStartupUnread` (default `true`) sends a notification for up to 5 newest unread messages when the helper starts/restarts, so existing unread mail isn't silent until the next email arrives. Set to `false` to only notify about mail arriving while the helper is running.
 - `previewFontSize` sets the preview body font size in pixels (default `15`, clamped to `10`–`30`).
 - `uiFontSize` overrides the size of all non-preview UI text (message list, tabs, subject/sender row, buttons, status, attachments, code picker) in pixels (default `15`, clamped to `10`–`30`). It scales the theme's font tokens (`caption`, `body-small`, `body`, `subtitle`, `title`) relative to the theme's base `body` size, so theme font settings still shape the hierarchy.
 

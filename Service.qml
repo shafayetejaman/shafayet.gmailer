@@ -20,6 +20,7 @@ Item {
   property string selectedAccount: ""
   property bool soundEnabled: true
   property bool voiceEnabled: false
+  property bool notifyOnStartupUnread: true
   readonly property int defaultPreviewFontSize: 15
   property int previewFontSize: root.defaultPreviewFontSize
   readonly property int defaultUiFontSize: 15
@@ -117,6 +118,7 @@ Item {
     if (!obj || typeof obj !== "object") obj = {}
     if (typeof obj.soundEnabled === "boolean") root.soundEnabled = obj.soundEnabled
     if (typeof obj.voiceEnabled === "boolean") root.voiceEnabled = obj.voiceEnabled
+    if (typeof obj.notifyOnStartupUnread === "boolean") root.notifyOnStartupUnread = obj.notifyOnStartupUnread
     if (typeof obj.selectedAccount === "string") root.selectedAccount = obj.selectedAccount
     var fontSize = Number(obj.previewFontSize)
     root.previewFontSize = isFinite(fontSize) && fontSize > 0
@@ -227,6 +229,8 @@ Item {
       "omarchy-notification-send",
       "--app-name", appName,
       "--image", root.pluginDir + "/gmail-icon.svg",
+      "-u", "normal",
+      "-t", "15000",
       summary,
       text,
       "--exec", "python3", root.helperPath, "notify-click", accountEmail, messageId
@@ -375,7 +379,7 @@ Item {
       "os.replace(tmp,p)\n"+
       "os.chmod(p,0o600)\n"]
     function writeSettings() {
-      payload = JSON.stringify({ soundEnabled: root.soundEnabled, voiceEnabled: root.voiceEnabled, selectedAccount: root.selectedAccount, previewFontSize: root.previewFontSize, uiFontSize: root.uiFontSize }) + "\n"
+      payload = JSON.stringify({ soundEnabled: root.soundEnabled, voiceEnabled: root.voiceEnabled, selectedAccount: root.selectedAccount, previewFontSize: root.previewFontSize, uiFontSize: root.uiFontSize, notifyOnStartupUnread: root.notifyOnStartupUnread }) + "\n"
       running = true
     }
     onStarted: {
