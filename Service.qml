@@ -143,6 +143,10 @@ Item {
     return "Click to mark all read"
   }
 
+  function redactCodeLikeDigits(text) {
+    return String(text || "").replace(/\b\d{4,8}\b/g, "••••")
+  }
+
   function notifyNewMail(account, message) {
     if (_suppressNotificationsUntilState) return
     var key = String(account || "") + ":" + String((message && message.id) || "")
@@ -150,28 +154,48 @@ Item {
     if (_seenNotificationKeys[key]) return
     _seenNotificationKeys[key] = true
 
-    var from = Model.neutralText(Model.senderName((message && message.from) || ""))
-    var subject = Model.neutralText((message && message.subject) || "(No subject)")
+    var rawFrom = String((message && message.from) || "")
+    var from = Model.neutralText(Model.senderName(rawFrom))
+    var subject = Model.neutralText((message && message.subject) || "")
     var body = Model.neutralText((message && message.snippet) || "")
-    var accountEmail = String(account || "")
+    var accountEmail = Model.neutralText(account || "")
     var messageId = String((message && message.id) || "")
     var action = String((message && message.clickAction) || "mark_read")
     var actionText = notifyActionText(action)
+    var codeDetected = (action === "copy" || action === "choose")
 
-    // Neutralize markup before it reaches notifications by using plain strings only.
-    var summary = from !== "" ? from : (accountEmail !== "" ? accountEmail : "Gmail")
+    if (codeDetected) {
+      // Never show a detected code anywhere in the notification.
+      from = redactCodeLikeDigits(from)
+      subject = redactCodeLikeDigits(subject)
+    }
+
+    var hasFrom = rawFrom.trim() !== "" && from !== "Unknown sender"
+    // Gmail-style layout: account email as source, "sender - subject" headline,
+    // snippet + click hint in the body.
+    var appName = accountEmail !== "" ? accountEmail : "Gmailer"
+    if (appName.charAt(0) === "-") appName = "Gmailer"
+    var summary = ""
+    if (hasFrom && subject !== "") summary = from + " - " + subject
+    else if (hasFrom) summary = from
+    else if (subject !== "") summary = subject
+    else summary = "New email"
     if (summary.charAt(0) === "-") summary = "New email: " + summary.replace(/^-+/, "")
-    // Never show a detected code in the notification; omit the snippet when a
-    // code was detected (the snippet often contains the code itself).
-    var text = subject + (action === "mark_read" && body !== "" ? "\n" + body : "") + "\n" + actionText
+
+    // Omit the snippet when a code was detected: it often contains the code.
+    var lines = []
+    if (!codeDetected && body !== "") lines.push(body)
+    lines.push(actionText)
+    var text = lines.join("\n")
     if (text.charAt(0) === "-") text = " " + text
 
-    // Use omarchy-notification-send. --exec must be last and its command is passed
-    // as argv words (no shell). Never pass email content/codes.
+    // Use omarchy-notification-send. --image sets the image-path hint so Toast
+    // draws our SVG icon (-i is only a themed icon name). --exec must be last
+    // and its command is passed as argv words (no shell). Never pass codes.
     Quickshell.execDetached([
       "omarchy-notification-send",
-      "--app-name", "Gmailer",
-      "-i", root.pluginDir + "/gmail-icon.svg",
+      "--app-name", appName,
+      "--image", root.pluginDir + "/gmail-icon.svg",
       summary,
       text,
       "--exec", "python3", root.helperPath, "notify-click", accountEmail, messageId

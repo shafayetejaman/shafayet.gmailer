@@ -184,7 +184,10 @@ def http_json(method: str, url: str, *, params: dict[str, Any] | None = None,
               data: dict[str, Any] | None = None, headers: dict[str, str] | None = None,
               form: dict[str, Any] | None = None, timeout: int = REQUEST_TIMEOUT) -> dict[str, Any]:
     if params:
-        q = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+        # doseq=True: Gmail's metadataHeaders is a repeated query param
+        # (metadataHeaders=From&metadataHeaders=Subject); without it a list is
+        # encoded as one string and Gmail returns no headers at all.
+        q = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None}, doseq=True)
         url = url + ("&" if "?" in url else "?") + q
     body = None
     req_headers = {"User-Agent": USER_AGENT}
@@ -918,7 +921,7 @@ def _notify_send(summary: str, body: str, *, urgency: str = "normal") -> None:
         cmd = [
             "omarchy-notification-send",
             "--app-name", "Gmailer",
-            "-i", icon,
+            "--image", icon,
             "-u", urgency,
             summary,
             body,

@@ -162,6 +162,7 @@ Notes:
 ## Notifications / sound / voice
 
 - Default: desktop notification (via `omarchy-notification-send`, Gmail icon) + sound for each newly detected unread email.
+- Layout matches Gmail's notifications: the account email is the source, the headline is `sender - subject` (fetched from Gmail's `From` and `Subject` metadata headers), and the body shows the snippet plus the click hint.
 - Clicking a notification runs `gmailer.py notify-click <account> <message-id>` through the notification's `--exec` argv (no shell, no code or email content passed). It inspects the subject and the **full** message body (plain-text and HTML parts are converted to plain text; HTML is never rendered and remote content is never loaded) using the same code detector as the panel's `y` key.
 - `notify-click` never writes the helper's `state.json`; the background helper picks up any read changes on its next poll.
 - No notifications for the initial backlog on first run or right after adding an account.
@@ -187,9 +188,8 @@ Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mo
   - QML renders message text with `textFormat: Text.PlainText`
   - no HTML rendering, no remote image loading
   - notification text is neutralized (markup-shaped content stripped) before sending
-  - notification codes are never shown in the notification body
+  - detected codes are never shown in the notification (the snippet is omitted and code-like digits in the subject are redacted when a code was detected)
 - No email data is passed through a shell command. External commands use argument arrays (`wl-copy`, `xdg-open`, `spd-say`, `canberra-gtk-play`, `omarchy-notification-send`, `python3 … notify-click`).
-- The helper never logs tokens, message bodies, or verification codes.
 
 ## Troubleshooting
 

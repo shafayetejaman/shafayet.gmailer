@@ -397,6 +397,47 @@ class GmailerTests(unittest.TestCase):
         self.assertFalse(gmailer.should_notify_new_mail({"seeded": True, "knownIds": ["m1"]}, "m1", initial_seed=False))
         self.assertTrue(gmailer.should_notify_new_mail({"seeded": True, "knownIds": ["m2"]}, "m1", initial_seed=False))
 
+    def test_metadata_headers_encoded_as_repeated_params(self):
+        # Gmail expects metadataHeaders=From&metadataHeaders=Subject..., not a
+        # single encoded list. Otherwise payload/headers comes back empty and
+        # notifications show "Unknown sender" / "(No subject)".
+        captured = []
+
+        class FakeResponse:
+            def __init__(self, body):
+                self._body = body
+            def read(self):
+                return self._body
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured.append(req.full_url)
+            return FakeResponse(json.dumps({
+                "id": "m1", "snippet": "Sent from my Samsung Galaxy smartphone.",
+                "payload": {"headers": [
+                    {"name": "From", "value": "shafaitzaman <s@example.com>"},
+                    {"name": "Subject", "value": "Hi"},
+                    {"name": "Date", "value": "Sat, 27 Dec 2026 10:00:00 +0000"},
+                ]},
+            }).encode("utf-8"))
+
+        orig_urlopen = gmailer.urllib.request.urlopen
+        orig_token = gmailer.get_valid_token
+        gmailer.urllib.request.urlopen = fake_urlopen
+        gmailer.get_valid_token = lambda cfg, email: {"access_token": "test-token"}
+        self.addCleanup(setattr, gmailer.urllib.request, "urlopen", orig_urlopen)
+        self.addCleanup(setattr, gmailer, "get_valid_token", orig_token)
+
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        msg = gmailer.get_message_metadata(cfg, "a@example.com", "m1")
+        self.assertIn("metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date", captured[0])
+        self.assertEqual(msg["from"], "shafaitzaman <s@example.com>")
+        self.assertEqual(msg["subject"], "Hi")
+        self.assertEqual(msg["date"], "Sat, 27 Dec 2026 10:00:00 +0000")
+
 
 if __name__ == "__main__":
     unittest.main()
