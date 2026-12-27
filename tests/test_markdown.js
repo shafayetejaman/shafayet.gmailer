@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const modelPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "GmailerModel.js");
 const source = fs.readFileSync(modelPath, "utf8").replace(/^\.pragma library/, "");
-const Model = new Function(`${source}\nreturn { markdownSafe, safeMarkdownUrl, previewRichText, sanitizePreviewHtml, shortDate };`)();
+const Model = new Function(`${source}\nreturn { markdownSafe, safeMarkdownUrl, previewRichText, sanitizePreviewHtml, safeImageSrc, safeImageDimension, shortDate };`)();
 
 test("preserves safe Markdown formatting", () => {
   const md = [
@@ -133,6 +133,55 @@ test("sanitizePreviewHtml strips unsafe tags, attributes and links", () => {
 
 test("sanitizePreviewHtml caps blank lines at two empty lines", () => {
   assert.equal(Model.sanitizePreviewHtml("A<br /><br /><br /><br /><br />B"), "A<br /><br /><br />B");
+});
+
+test("sanitizePreviewHtml allows only local cache images with safe width and height", () => {
+  const dir = "/tmp/gmailer-test/.local/state/omarchy/gmailer/images";
+  const good = `file://${dir}/deadbeef.png`;
+  assert.equal(
+    Model.sanitizePreviewHtml(`Hi <img src="${good}" width="400" height="300" onerror="alert(1)" />`, 15, dir),
+    `Hi <img src="${good}" width="400" height="300" />`
+  );
+  assert.equal(
+    Model.sanitizePreviewHtml(`<img src="file://${dir}/a1.webp" width="12" height="8" />`, 15, dir),
+    `<img src="file://${dir}/a1.webp" width="12" height="8" />`
+  );
+  assert.equal(
+    Model.sanitizePreviewHtml(`<img src="${good}" width="nope" height="9999" />`, 15, dir),
+    `<img src="${good}" />`
+  );
+  // No cache dir passed -> no <img> emitted at all (blocked-by-default).
+  assert.equal(Model.sanitizePreviewHtml(`<img src="${good}" width="400" />`).includes("<img"), false);
+});
+
+test("sanitizePreviewHtml rejects remote, encoded, and out-of-cache image src values", () => {
+  const dir = "/tmp/gmailer-test/.local/state/omarchy/gmailer/images";
+  const bad = [
+    "https://evil.example/p.png",
+    "http://evil.example/p.png",
+    "data:image/png;base64,iVBORw0KGgo=",
+    "javascript:alert(1)",
+    "cid:logo@example",
+    "/etc/passwd",
+    "file:///etc/passwd",
+    `file://${dir}/../secret.png`,
+    `file://${dir}/%2e%2e/secret.png`,
+    `file://${dir}/sub/pic.png`,
+    `file://${dir}/pic.svg`,
+    `file://${dir}/pic.exe`,
+    `file://${dir}/pic.png?x=1`,
+    `file://${dir}/pic.png#frag`,
+    `file://evil.example${dir}/pic.png`,
+    `file://${dir}/pic.png%00.txt`,
+  ];
+  for (const src of bad) {
+    const out = Model.sanitizePreviewHtml(`<img src="${src}" alt="fallback" onerror="alert(1)" />`, 15, dir);
+    assert.equal(out.includes("<img"), false, `accepted bad src: ${src}`);
+    assert.equal(out.includes("alert(1)"), false);
+  }
+  assert.equal(Model.safeImageDimension("4000"), 4000);
+  assert.equal(Model.safeImageDimension("4001"), 0);
+  assert.equal(Model.safeImageDimension("-1"), 0);
 });
 
 test("shortDate uses local 12-hour AM/PM time", () => {

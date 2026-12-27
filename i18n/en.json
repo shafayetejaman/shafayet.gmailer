@@ -28,6 +28,8 @@
   "preview.attachments": "Attachments",
   "preview.download": "Download",
   "preview.loadImage": "Click to load image",
+  "preview.imagesBlocked": "Images in this message are blocked.",
+  "preview.loadImages": "Load images",
   "status.openingAttachment": "Opening attachment…",
   "status.downloadingAttachment": "Downloading attachment…",
   "status.attachmentOpened": "Attachment opened.",

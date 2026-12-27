@@ -154,7 +154,33 @@ function previewRichText(value) {
   return out.join("<br />");
 }
 
-function sanitizePreviewHtml(value, maxSize) {
+function safeImageSrc(value, imageCacheDir) {
+  // Only local files directly inside the gmailer image cache are allowed.
+  var raw = String(value || "").trim();
+  var base = String(imageCacheDir || "").replace(/\/+$/, "");
+  if (!base || !/^file:\/\//i.test(raw) || /[\u0000-\u001F\u007F?#]/.test(raw)) return "";
+  var pathPart = raw.slice(7);
+  if (pathPart.charAt(0) !== "/") return "";
+  var decoded;
+  try { decoded = decodeURIComponent(pathPart); } catch (e) { return ""; }
+  var decodedBase = base;
+  try { decodedBase = decodeURIComponent(base); } catch (e) {}
+  var prefix = decodedBase.replace(/\/+$/, "") + "/";
+  if (decoded.indexOf(prefix) !== 0 && decoded.indexOf(base + "/") !== 0) return "";
+  var name = decoded.slice(decoded.indexOf(prefix) === 0 ? prefix.length : base.length + 1);
+  if (!/^[A-Za-z0-9._-]{1,80}$/.test(name) || name.indexOf("..") >= 0) return "";
+  if (!/\.(?:png|jpe?g|gif|webp)$/i.test(name)) return "";
+  return raw.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function safeImageDimension(value) {
+  var m = String(value || "").match(/^(\d+)$/);
+  if (!m) return 0;
+  var n = Number(m[1]);
+  return (n > 0 && n <= 4000) ? n : 0;
+}
+
+function sanitizePreviewHtml(value, maxSize, imageCacheDir) {
   // Final allowlist pass over the sanitized rich text from the Python side.
   if (value === null || value === undefined) return "";
   var cap = Number(maxSize);
@@ -163,7 +189,7 @@ function sanitizePreviewHtml(value, maxSize) {
   var s = String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
   var out = [];
   var stack = [];
-  var known = { b: "b", strong: "b", i: "i", em: "i", u: "u", ins: "u", s: "s", del: "s", strike: "s", span: "span", a: "a", br: "br", hr: "hr" };
+  var known = { b: "b", strong: "b", i: "i", em: "i", u: "u", ins: "u", s: "s", del: "s", strike: "s", span: "span", a: "a", br: "br", hr: "hr", img: "img" };
   var re = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>|(&(?:[a-z][a-z0-9]*|#[0-9]+|#x[0-9a-f]+);)/gi;
   var last = 0, m;
 
@@ -186,13 +212,27 @@ function sanitizePreviewHtml(value, maxSize) {
     var tag = known[String(m[2] || "").toLowerCase()];
     if (!tag) continue;
     if (m[1] === "/") {
-      if (tag === "br" || tag === "hr") continue;
+      if (tag === "br" || tag === "hr" || tag === "img") continue;
       closeTo(tag);
       continue;
     }
     var attrs = m[3] || "";
     if (tag === "br" || tag === "hr") {
       out.push("<" + tag + " />");
+    } else if (tag === "img") {
+      var srcMatch = attrs.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      var rawSrc = srcMatch ? String(srcMatch[1] !== undefined ? srcMatch[1] : srcMatch[2]) : "";
+      var src = safeImageSrc(rawSrc, imageCacheDir);
+      if (src) {
+        var wMatch = attrs.match(/\bwidth\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']+))/i);
+        var hMatch = attrs.match(/\bheight\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']+))/i);
+        var w = safeImageDimension(wMatch ? (wMatch[1] !== undefined ? wMatch[1] : (wMatch[2] !== undefined ? wMatch[2] : wMatch[3])) : "");
+        var h = safeImageDimension(hMatch ? (hMatch[1] !== undefined ? hMatch[1] : (hMatch[2] !== undefined ? hMatch[2] : hMatch[3])) : "");
+        var imgTag = '<img src="' + src + '"';
+        if (w) imgTag += ' width="' + w + '"';
+        if (h) imgTag += ' height="' + h + '"';
+        out.push(imgTag + " />");
+      }
     } else if (tag === "span") {
       var sizeMatch = attrs.match(/font-size\s*:\s*(\d+(?:\.\d+)?)px/i);
       var style = "";

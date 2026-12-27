@@ -128,6 +128,8 @@ Item {
   signal codeCandidatesError(string account, string messageId, string message, string requestId)
   signal messageBody(var payload)
   signal messageBodyError(var payload)
+  signal messageImages(var payload)
+  signal messageImagesError(var payload)
   signal attachmentReady(var payload)
   signal attachmentSaved(var payload)
   signal attachmentError(var payload)
@@ -151,6 +153,9 @@ Item {
   }
   function requestMessageBody(account, id, requestId) {
     return sendCommand({cmd: "get_message_body", account: account, id: id, requestId: requestId || ""})
+  }
+  function requestMessageImages(account, id, requestId, maxWidth) {
+    return sendCommand({cmd: "load_images", account: account, id: id, requestId: requestId || "", maxWidth: maxWidth || 0})
   }
 
   function requestOpenAttachment(account, id, attachment, download, requestId, openExternal) {
@@ -288,6 +293,14 @@ Item {
     }
     if (obj.type === "message_body_error") {
       root.messageBodyError(obj)
+      return
+    }
+    if (obj.type === "message_images") {
+      root.messageImages(obj)
+      return
+    }
+    if (obj.type === "message_images_error") {
+      root.messageImagesError(obj)
       return
     }
     if (obj.type === "attachment_ready") {

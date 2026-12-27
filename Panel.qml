@@ -36,6 +36,12 @@ Item {
   property string previewId: ""
   property bool previewLoading: false
   property string previewError: ""
+  property bool imagesLoaded: false
+  property bool imagesLoading: false
+  property string imageRequestId: ""
+  property string loadedBodyKey: ""
+  property string loadedBodyHtml: ""
+  readonly property string imageCacheDir: service ? (service.settingsDir + "/images") : ((Quickshell.env("HOME") || "") + "/.local/state/omarchy/gmailer/images")
   property string attachmentStatus: ""
 
   onSelectedIndexChanged: root.refreshPreview()
@@ -158,10 +164,34 @@ Item {
 
   function previewBodyText() {
     var cached = previewCached()
-    if (cached && cached.bodyHtml) return Model.sanitizePreviewHtml(cached.bodyHtml, Math.min(20, root.previewFontSize + 5))
+    var cap = Math.min(20, root.previewFontSize + 5)
+    if (root.imagesLoaded && root.loadedBodyKey === previewKey(root.previewAccount, root.previewId) && root.loadedBodyHtml)
+      return Model.sanitizePreviewHtml(root.loadedBodyHtml, cap, root.imageCacheDir)
+    if (cached && cached.bodyHtml) return Model.sanitizePreviewHtml(cached.bodyHtml, cap, root.imageCacheDir)
     if (cached && cached.bodyText) return Model.previewRichText(cached.bodyText)
     var msg = currentMessage()
     return msg ? Model.previewRichText(msg.snippet || "") : strings.t("preview.none")
+  }
+
+  function previewShowImageBar() {
+    if (root.imagesLoaded) return false
+    var cached = previewCached()
+    return !!(cached && cached.hasImages)
+  }
+
+  function loadPreviewImages() {
+    if (!previewShowImageBar() || root.imagesLoading) return
+    var msg = currentMessage()
+    if (!msg || !service) return
+    root.imageRequestId = String(Date.now()) + "-" + Math.random().toString(16).slice(2)
+    root.imagesLoading = true
+    var maxWidth = previewFlick ? Math.floor(previewFlick.width - 16) : 480
+    if (!service.requestMessageImages(msg.account, msg.id, root.imageRequestId, maxWidth)) {
+      root.imagesLoading = false
+      root.imageRequestId = ""
+      root.statusLine = strings.t("preview.loadFailed")
+      statusTimer.restart()
+    }
   }
 
   function previewAttachments() {
@@ -240,6 +270,11 @@ Item {
     root.previewAccount = msg.account
     root.previewId = msg.id
     root.previewError = ""
+    root.imagesLoaded = false
+    root.imagesLoading = false
+    root.imageRequestId = ""
+    root.loadedBodyKey = ""
+    root.loadedBodyHtml = ""
     var cached = root.previewBodies[key]
     // Re-fetch if cache is missing or from an older version without attachments.
     if (cached !== undefined && cached.attachments !== undefined) {
@@ -408,6 +443,7 @@ Item {
         date: String(payload.date || ""),
         bodyText: String(payload.bodyText || ""),
         bodyHtml: String(payload.bodyHtml || ""),
+        hasImages: !!payload.hasImages,
         attachments: Array.isArray(payload.attachments) ? payload.attachments : []
       }
       var keys = Object.keys(next)
@@ -422,6 +458,23 @@ Item {
       if (payload.account !== root.previewAccount || payload.id !== root.previewId) return
       root.previewLoading = false
       root.previewError = payload.message && payload.message !== "" ? String(payload.message) : strings.t("preview.loadFailed")
+    }
+    function onMessageImages(payload) {
+      if (!payload) return
+      if (payload.requestId && payload.requestId !== root.imageRequestId) return
+      if (payload.account !== root.previewAccount || payload.id !== root.previewId) return
+      root.loadedBodyKey = previewKey(payload.account, payload.id)
+      root.loadedBodyHtml = String(payload.bodyHtml || "")
+      root.imagesLoading = false
+      root.imagesLoaded = true
+    }
+    function onMessageImagesError(payload) {
+      if (!payload) return
+      if (payload.requestId && payload.requestId !== root.imageRequestId) return
+      if (payload.account !== root.previewAccount || payload.id !== root.previewId) return
+      root.imagesLoading = false
+      root.statusLine = payload.message && payload.message !== "" ? String(payload.message) : strings.t("preview.loadFailed")
+      statusTimer.restart()
     }
     function onAttachmentReady(payload) {
       if (!payload) return
@@ -818,6 +871,47 @@ Item {
 
                   Rectangle { Layout.fillWidth: true; height: 1; color: Util.alpha(Commons.Color.menu.text, 0.1) }
 
+                  // Shown only when the message has images and they have not been loaded yet.
+                  Rectangle {
+                    Layout.fillWidth: true
+                    visible: root.previewShowImageBar()
+                    implicitHeight: imageBarRow.implicitHeight + Style.space(10)
+                    radius: Math.max(4, Style.cornerRadius - 4)
+                    color: Util.alpha(Commons.Color.menu.text, 0.04)
+                    border.color: Commons.Color.menu.border
+                    border.width: 1
+
+                    RowLayout {
+                      id: imageBarRow
+                      anchors.fill: parent
+                      anchors.leftMargin: Style.space(10)
+                      anchors.rightMargin: Style.space(8)
+                      spacing: Style.space(8)
+
+                      Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: strings.t("preview.imagesBlocked")
+                        color: Commons.Color.menu.text
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
+                        elide: Text.ElideRight
+                        maximumLineCount: 1
+                      }
+                      Button {
+                        foreground: Commons.Color.menu.text
+                        accent: Commons.Color.menu.selectedText
+                        bordered: true
+                        fontFamily: Style.font.family
+                        fontSize: Style.font.caption
+                        horizontalPadding: Style.space(8)
+                        verticalPadding: Style.space(4)
+                        text: strings.t("preview.loadImages")
+                        onClicked: root.loadPreviewImages()
+                      }
+                    }
+                  }
+
                   Flickable {
                     id: previewFlick
                     Layout.fillWidth: true
@@ -1046,6 +1140,7 @@ Item {
           if (event.key === Qt.Key_M) { root.markSelectedRead(); event.accepted = true; return }
           if (event.key === Qt.Key_A && (event.modifiers & Qt.ShiftModifier)) { root.markAllRead(); event.accepted = true; return }
           if (event.key === Qt.Key_Y) { root.copyCodeFromSelection(); event.accepted = true; return }
+          if (event.key === Qt.Key_I) { root.loadPreviewImages(); event.accepted = true; return }
         }
       }
     }

@@ -6,6 +6,7 @@ Stdlib only. No network calls are made by QML; this process owns all Gmail I/O.
 Protocol (stdin/stdout, one JSON object per line):
   stdin commands:
     {"cmd":"poll"}                     # force poll now
+    {"cmd":"load_images"}              # opt-in body image load, returns local cache paths
     {"cmd":"list_accounts"}
     {"cmd":"mark_read","account":"a@x","id":"msgid"}
     {"cmd":"mark_all_read"}            # all accounts, all matching unread
@@ -17,6 +18,8 @@ Protocol (stdin/stdout, one JSON object per line):
     {"type":"state","accounts":[{"email":...,"status":...,"error":...,"unread_count":...,"messages":[...]}]}
     {"type":"new_mail","account":"...","message":{...}}  # only for genuinely new mail
     {"type":"open_url","url":"..."}
+    {"type":"message_images","account":"...","id":"...","bodyHtml":"..."}  # local file paths only
+    {"type":"message_images_error","account":"...","id":"...","message":"..."}
     {"type":"info","message":"..."}
     {"type":"error","message":"..."}
 
@@ -28,11 +31,16 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
+import re
 import secrets
 import selectors
 import socket
+import ssl
+import struct
 import sys
 import threading
 import time
@@ -58,6 +66,19 @@ POLL_INTERVAL = 10.0
 REQUEST_TIMEOUT = 20
 MAX_MESSAGES = 100  # cap per account for UI/state/list; mark-all-read still covers all matching unread
 USER_AGENT = "omarchy-gmailer/1.0"
+
+# Body image loading (opt-in per message; see build_loaded_image_html).
+IMAGE_CACHE_NAME = "images"
+IMAGE_MAX_COUNT = 24
+IMAGE_MAX_BYTES = 2 * 1024 * 1024
+IMAGE_MAX_TOTAL = 10 * 1024 * 1024
+IMAGE_MAX_DIM = 4000
+IMAGE_REQUEST_TIMEOUT = 8
+IMAGE_MAX_REDIRECTS = 5
+IMAGE_CACHE_MAX_AGE = 24 * 3600
+IMAGE_CACHE_MAX_BYTES = 50 * 1024 * 1024
+IMAGE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+IMAGE_EXT_RE = re.compile(r"\.(?:png|jpe?g|gif|webp)$", re.I)
 
 
 def eprint(msg: str) -> None:
@@ -575,12 +596,13 @@ def _strip_html_to_text(html: str, *, preserve_paragraphs: bool = False) -> str:
     return s.strip()
 
 
-def _html_to_preview_rich_text(html: str) -> str:
+def _html_to_preview_rich_text(html: str, *, image_sources: dict[str, dict[str, Any]] | None = None) -> str:
     """Convert untrusted email HTML into a minimal, safe Qt rich-text subset.
 
     Keeps bold/italic/underline/strike, monospace, relative font sizes and
     http(s) link labels close to the original HTML, while dropping scripts,
-    styles, images and all other markup. Line breaks match
+    styles and all other markup. Images are dropped unless image_sources maps
+    their src to an already-validated local cache file. Line breaks match
     _strip_html_to_text(preserve_paragraphs=True), capped at two empty lines.
     """
     if not html:
@@ -631,6 +653,25 @@ def _html_to_preview_rich_text(html: str) -> str:
             # Stack of emitted opening tags; "" marks a block boundary.
             self.stack: list[str] = []
             self.ignored: list[str] = []
+            self.image_sources = image_sources
+
+        def _emit_img(self, attr: dict[str, str | None]) -> None:
+            if self.image_sources is None:
+                return
+            src = html_lib.unescape(attr.get("src") or "").strip()
+            resolved = self.image_sources.get(src)
+            if resolved and _is_allowed_image_src(str(resolved.get("src") or "")):
+                w, h = resolved.get("width", 0), resolved.get("height", 0)
+                tag = '<img src="' + html_lib.escape(str(resolved["src"]), quote=True) + '"'
+                for name, val in (("width", w), ("height", h)):
+                    if isinstance(val, int) and 0 < val <= IMAGE_MAX_DIM:
+                        tag += f' {name}="{val}"'
+                self._emit(tag + " />")
+                return
+            # A failed image shows its alt text (plain, escaped).
+            alt = html_lib.unescape(attr.get("alt") or "").strip()
+            if alt:
+                self._text(alt)
 
         def _emit(self, text: str) -> None:
             if not self.ignored:
@@ -684,7 +725,7 @@ def _html_to_preview_rich_text(html: str) -> str:
             elif tag == "hr":
                 self._emit("<br /><br /><hr /><br /><br />")
             elif tag == "img":
-                return
+                self._emit_img(attr)
             elif tag == "li":
                 self.stack.append("")
                 self._emit("•&nbsp;")
@@ -726,6 +767,9 @@ def _html_to_preview_rich_text(html: str) -> str:
                 self._emit("<br />")
             elif tag == "hr":
                 self._emit("<br /><br /><hr /><br /><br />")
+            elif tag == "img":
+                if not self.ignored:
+                    self._emit_img({k.lower(): (v or "") for k, v in attrs})
 
         def handle_endtag(self, tag: str) -> None:
             tag = tag.lower()
@@ -824,7 +868,7 @@ def extract_text_from_payload(payload: dict[str, Any], *, display: bool = False)
     return ""
 
 
-def extract_preview_html(payload: dict[str, Any]) -> str:
+def extract_preview_html(payload: dict[str, Any], *, image_sources: dict[str, dict[str, Any]] | None = None) -> str:
     """Build a sanitized Qt rich-text preview from a message's HTML part(s)."""
     if not isinstance(payload, dict):
         return ""
@@ -837,7 +881,7 @@ def extract_preview_html(payload: dict[str, Any]) -> str:
         body = part.get("body") or {}
         data = body.get("data")
         if isinstance(data, str) and data and mime == "text/html":
-            parts.append(_html_to_preview_rich_text(decode_base64url(data)))
+            parts.append(_html_to_preview_rich_text(decode_base64url(data), image_sources=image_sources))
         for child in part.get("parts") or []:
             if isinstance(child, dict):
                 walk(child)
@@ -849,8 +893,498 @@ def extract_preview_html(payload: dict[str, Any]) -> str:
         if isinstance(data, str) and data:
             text = decode_base64url(data)
             if "<" in text and ">" in text:
-                parts.append(_html_to_preview_rich_text(text))
+                parts.append(_html_to_preview_rich_text(text, image_sources=image_sources))
     return "<br /><br />".join(p for p in parts if p.strip())
+
+
+# --- Opt-in body image loading ------------------------------------------------
+# Image references are discovered without any network request. Only when the
+# user explicitly loads images does the helper fetch them, validate the content,
+# and put local cache files (never remote URLs) into the preview HTML.
+
+
+def image_cache_dir() -> Path:
+    return STATE_DIR / IMAGE_CACHE_NAME
+
+
+def _is_allowed_image_src(src: str, cache_dir: Path | None = None) -> bool:
+    """Only file:// paths directly inside the gmailer image cache are allowed."""
+    raw = (src or "").strip()
+    if not raw.lower().startswith("file://") or re.search(r"[\x00-\x1f\x7f?#]", raw):
+        return False
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() != "file" or parsed.netloc:
+        return False
+    root = os.path.normpath(str((cache_dir or image_cache_dir())))
+    path = os.path.normpath(urllib.parse.unquote(parsed.path))
+    parent, name = os.path.split(path)
+    return (parent == root and IMAGE_NAME_RE.fullmatch(name) is not None
+            and ".." not in name and IMAGE_EXT_RE.search(name) is not None)
+
+
+def collect_preview_image_refs(payload: dict[str, Any]) -> list[dict[str, str]]:
+    """Return ordered {src, alt} refs from HTML parts without fetching anything."""
+    if not isinstance(payload, dict):
+        return []
+    import html as html_lib
+    from html.parser import HTMLParser
+
+    class _ImgCollector(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.items: list[dict[str, str]] = []
+
+        def _add(self, attrs: list[tuple[str, str | None]]) -> None:
+            a = {k.lower(): (v or "") for k, v in attrs}
+            src = html_lib.unescape(a.get("src") or "").strip()
+            if src:
+                self.items.append({"src": src, "alt": html_lib.unescape(a.get("alt") or "").strip()})
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag.lower() == "img":
+                self._add(attrs)
+
+        def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag.lower() == "img":
+                self._add(attrs)
+
+        def handle_comment(self, data: str) -> None:
+            pass
+
+    refs: list[dict[str, str]] = []
+
+    def walk(part: dict[str, Any]) -> None:
+        if not isinstance(part, dict):
+            return
+        mime = (part.get("mimeType") or "").lower()
+        body = part.get("body") or {}
+        data = body.get("data")
+        if isinstance(data, str) and data and mime == "text/html":
+            collector = _ImgCollector()
+            collector.feed(decode_base64url(data))
+            collector.close()
+            refs.extend(collector.items)
+        for child in part.get("parts") or []:
+            if isinstance(child, dict):
+                walk(child)
+
+    walk(payload)
+    if not refs:
+        body = payload.get("body") or {}
+        data = body.get("data")
+        if isinstance(data, str) and data:
+            text = decode_base64url(data)
+            if "<" in text and ">" in text:
+                collector = _ImgCollector()
+                collector.feed(text)
+                collector.close()
+                refs.extend(collector.items)
+    return refs
+
+
+def collect_cid_parts(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Map Content-ID -> MIME part for inline cid: images."""
+    out: dict[str, dict[str, Any]] = {}
+
+    def walk(part: dict[str, Any]) -> None:
+        if not isinstance(part, dict):
+            return
+        cid = _part_header(part, "Content-ID").strip().strip("<>")
+        if cid:
+            out.setdefault(cid, part)
+        for child in part.get("parts") or []:
+            if isinstance(child, dict):
+                walk(child)
+
+    walk(payload)
+    return out
+
+
+def message_has_images(payload: dict[str, Any], cid_map: dict[str, dict[str, Any]] | None = None) -> bool:
+    """True if the HTML body references a loadable https or cid: image."""
+    cid_map = cid_map if cid_map is not None else collect_cid_parts(payload)
+    lower_cids = {k.lower() for k in cid_map}
+    for ref in collect_preview_image_refs(payload):
+        src = ref["src"]
+        low = src.lower()
+        if low.startswith("https://"):
+            return True
+        if low.startswith("cid:") and src[4:].strip().strip("<>").lower() in lower_cids:
+            return True
+    return False
+
+
+def _check_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+    candidate = ip
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        candidate = ip.ipv4_mapped
+    if (candidate.is_loopback or candidate.is_private or candidate.is_link_local
+            or candidate.is_multicast or candidate.is_reserved or candidate.is_unspecified
+            or not candidate.is_global):
+        raise ValueError("blocked address")
+
+
+def _validate_image_host(host: str) -> list[str]:
+    """Resolve host and check every IP; return the checked IP strings."""
+    host = (host or "").strip().lower().rstrip(".")
+    if not host or len(host) > 253 or any(c in host for c in " \t\r\n/\\@"):
+        raise ValueError("bad host")
+    if host == "localhost" or host.endswith((".local", ".localhost", ".localdomain")):
+        raise ValueError("local host")
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        _check_public_ip(literal)
+        return [str(literal)]
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as e:
+        raise ValueError("dns failed") from e
+    ips: list[str] = []
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip = ipaddress.ip_address(addr.split("%")[0])
+        except ValueError:
+            raise ValueError("bad resolved address") from None
+        _check_public_ip(ip)
+        ips.append(str(ip))
+    if not ips:
+        raise ValueError("no addresses")
+    return ips
+
+
+def _validate_image_url(url: str) -> tuple[str, int, list[str]]:
+    """Validate an https image URL; return (host, port, checked IPs)."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
+        raise ValueError("bad url scheme")
+    host = parsed.hostname or ""
+    try:
+        port = parsed.port or 443
+    except ValueError:
+        raise ValueError("bad port") from None
+    if port != 443:
+        raise ValueError("bad port")
+    return host, port, _validate_image_host(host)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Connect to a pre-validated IP while keeping TLS SNI/Host/cert on the hostname.
+
+    connect() is overridden directly because CPython's C-accelerated
+    HTTPConnection.connect does not dispatch to a Python _create_connection
+    override.
+    """
+
+    def __init__(self, host: str, port: int, pinned_ip: str, timeout: float):
+        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+
+
+def _fetch_https_image(url: str) -> bytes:
+    """Fetch one https image, re-validating every redirect and checking every resolved IP.
+
+    Sends no cookies or referrer, enforces the byte limit and request timeout.
+    """
+    deadline = time.monotonic() + IMAGE_REQUEST_TIMEOUT
+    current = url
+    for _ in range(IMAGE_MAX_REDIRECTS + 1):
+        host, port, ips = _validate_image_url(current)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("image timeout")
+        parsed = urllib.parse.urlsplit(current)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        conn = _PinnedHTTPSConnection(host, port, ips[0], min(IMAGE_REQUEST_TIMEOUT, remaining))
+        try:
+            # http.client sends no cookies and we add no Referer header.
+            conn.request("GET", path, headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "image/png,image/jpeg,image/gif,image/webp,*/*;q=0.8",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+            })
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                location = resp.getheader("Location")
+                if not location:
+                    raise ValueError("redirect without location")
+                current = urllib.parse.urljoin(current, location)
+                continue
+            if resp.status != 200:
+                raise ValueError("image http status")
+            declared = resp.getheader("Content-Length")
+            if declared and declared.isdigit() and int(declared) > IMAGE_MAX_BYTES:
+                raise ValueError("image too large")
+            chunks: list[bytes] = []
+            total = 0
+            while total <= IMAGE_MAX_BYTES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError("image timeout")
+                if conn.sock is not None:
+                    conn.sock.settimeout(remaining)
+                chunk = resp.read(min(65536, IMAGE_MAX_BYTES + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > IMAGE_MAX_BYTES:
+                    raise ValueError("image too large")
+                chunks.append(chunk)
+            else:
+                raise ValueError("image too large")
+            return b"".join(chunks)
+        finally:
+            conn.close()
+    raise ValueError("too many redirects")
+
+
+def _jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
+    i, n = 2, len(data)
+    while i + 4 <= n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            return None
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if i + 2 > n:
+            return None
+        seglen = struct.unpack(">H", data[i:i + 2])[0]
+        if seglen < 2 or i + seglen > n:
+            return None
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and seglen >= 7:
+            h, w = struct.unpack(">HH", data[i + 3:i + 7])
+            return w, h
+        i += seglen
+    return None
+
+
+def _webp_dimensions(data: bytes) -> tuple[int, int] | None:
+    if len(data) < 20:
+        return None
+    kind = data[12:16]
+    if kind == b"VP8X" and len(data) >= 30:
+        return (int.from_bytes(data[24:27], "little") + 1, int.from_bytes(data[27:30], "little") + 1)
+    if kind == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
+        return (struct.unpack("<H", data[26:28])[0] & 0x3FFF, struct.unpack("<H", data[28:30])[0] & 0x3FFF)
+    if kind == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+        bits = int.from_bytes(data[21:25], "little")
+        return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+    return None
+
+
+def _image_format_and_size(data: bytes) -> tuple[str, int, int] | None:
+    """Check image type by file content, returning (ext, width, height) or None."""
+    if not data or len(data) > IMAGE_MAX_BYTES:
+        return None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(data) < 24 or data[12:16] != b"IHDR":
+            return None
+        w, h = struct.unpack(">II", data[16:24])
+        ext = "png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        wh = _jpeg_dimensions(data)
+        if wh is None:
+            return None
+        w, h = wh
+        ext = "jpg"
+    elif data[:6] in (b"GIF87a", b"GIF89a"):
+        if len(data) < 10:
+            return None
+        w, h = struct.unpack("<HH", data[6:10])
+        ext = "gif"
+    elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        wh = _webp_dimensions(data)
+        if wh is None:
+            return None
+        w, h = wh
+        ext = "webp"
+    else:
+        return None
+    if w <= 0 or h <= 0 or w > IMAGE_MAX_DIM or h > IMAGE_MAX_DIM:
+        return None
+    return ext, w, h
+
+
+def _cleanup_image_cache() -> None:
+    d = image_cache_dir()
+    try:
+        entries: list[tuple[float, int, Path]] = []
+        now = time.time()
+        for p in d.iterdir():
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            age = now - st.st_mtime
+            if not p.is_file():
+                continue
+            if p.name.endswith(".tmp"):
+                if age > 3600:
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+                continue
+            if IMAGE_NAME_RE.fullmatch(p.name) is None or IMAGE_EXT_RE.search(p.name) is None:
+                continue
+            if age > IMAGE_CACHE_MAX_AGE:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            else:
+                entries.append((st.st_mtime, st.st_size, p))
+        total = sum(e[1] for e in entries)
+        if total > IMAGE_CACHE_MAX_BYTES:
+            entries.sort()
+            for _, size, p in entries:
+                if total <= IMAGE_CACHE_MAX_BYTES:
+                    break
+                try:
+                    p.unlink()
+                    total -= size
+                except OSError:
+                    pass
+    except FileNotFoundError:
+        pass
+
+
+def _store_image(data: bytes, ext: str, cache_key: str) -> Path:
+    d = image_cache_dir()
+    _ensure_dir(d)
+    digest = hashlib.sha256(cache_key.encode("utf-8", errors="replace") + b"\x00" + data).hexdigest()[:32]
+    name = digest + "." + ext
+    target = d / name
+    if target.exists() and target.stat().st_size == len(data):
+        try:
+            os.chmod(target, 0o600)
+            os.utime(target, None)
+        except OSError:
+            pass
+        return target
+    tmp = d / (name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, target)
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    return target
+
+
+def _part_image_bytes(part: dict[str, Any], cfg: dict[str, Any], email: str, msg_id: str) -> bytes:
+    body = part.get("body") or {}
+    b64 = body.get("data")
+    if isinstance(b64, str) and b64:
+        pad = "=" * ((4 - len(b64) % 4) % 4)
+        return base64.urlsafe_b64decode((b64 + pad).encode("ascii"))
+    attachment_id = body.get("attachmentId")
+    if isinstance(attachment_id, str) and attachment_id:
+        return fetch_attachment_bytes(cfg, email, msg_id, attachment_id)
+    return b""
+
+
+def _scale_image_dimensions(w: int, h: int, cap_width: int) -> tuple[int, int]:
+    if w > cap_width:
+        return cap_width, max(1, round(h * cap_width / w))
+    return w, h
+
+
+def build_loaded_image_html(payload: dict[str, Any], *, email: str = "", msg_id: str = "",
+                            cfg: dict[str, Any] | None = None, max_width: int = 0) -> str:
+    """Resolve body images into local cache files and render them in place.
+
+    Only https: and inline cid: sources are considered; anything that fails
+    validation is left out so the sanitizer shows its alt text instead.
+    """
+    refs = collect_preview_image_refs(payload)
+    cid_map = collect_cid_parts(payload)
+    lower_cids = {k.lower(): v for k, v in cid_map.items()}
+    cap_width = max(100, min(1200, int(max_width or 480)))
+    sources: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    total = 0
+    count = 0
+    attempted = 0
+    for ref in refs:
+        src = ref["src"]
+        if src in seen:
+            continue
+        seen.add(src)
+        if attempted >= IMAGE_MAX_COUNT or total >= IMAGE_MAX_TOTAL:
+            continue
+        low = src.lower()
+        try:
+            if low.startswith("https://"):
+                attempted += 1
+                data = _fetch_https_image(src)
+                cache_key = "https|" + src
+            elif low.startswith("cid:"):
+                cid = src[4:].strip().strip("<>")
+                part = cid_map.get(cid) or lower_cids.get(cid.lower())
+                if part is None:
+                    continue
+                attempted += 1
+                data = _part_image_bytes(part, cfg or {}, email, msg_id)
+                cache_key = "cid|" + email + "|" + msg_id + "|" + cid.lower()
+            else:
+                continue
+            if not (0 < len(data) <= IMAGE_MAX_BYTES) or total + len(data) > IMAGE_MAX_TOTAL:
+                continue
+            info = _image_format_and_size(data)
+            if info is None:
+                continue
+            ext, w, h = info
+            target = _store_image(data, ext, cache_key)
+            dw, dh = _scale_image_dimensions(w, h, cap_width)
+            sources[src] = {"src": target.as_uri(), "width": dw, "height": dh}
+            total += len(data)
+            count += 1
+        except Exception:
+            # A failed image must never leak a remote URL to QML; its alt text
+            # is emitted by the rich-text sanitizer.
+            continue
+    return extract_preview_html(payload, image_sources=sources)
+
+
+def _full_message_payload(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, Any] | None:
+    try:
+        resp = gmail_get_valid("GET", f"/messages/{urllib.parse.quote(msg_id, safe='')}", cfg, email,
+                               params={"format": "full", "fields": "payload"})
+    except ApiError as e:
+        if e.status == 404:
+            return None
+        raise
+    return resp.get("payload") or {}
 
 
 def get_message_full(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, Any] | None:
@@ -877,6 +1411,7 @@ def get_message_full(cfg: dict[str, Any], email: str, msg_id: str) -> dict[str, 
         "bodyText": extract_text_from_payload(payload),
         "displayText": extract_text_from_payload(payload, display=True),
         "displayHtml": extract_preview_html(payload),
+        "hasImages": message_has_images(payload),
         "attachments": attachments,
     }
 
@@ -2015,10 +2550,44 @@ def daemon_loop() -> int:
                                 "date": msg.get("date", ""),
                                 "bodyText": msg.get("displayText", "") or msg.get("bodyText", "") or msg.get("snippet", ""),
                                 "bodyHtml": msg.get("displayHtml", ""),
+                                "hasImages": bool(msg.get("hasImages", False)),
                                 "attachments": msg.get("attachments", []) or [],
                             })
                         else:
                             emit({"type": "message_body_error", "account": email, "id": msg_id,
+                                  "requestId": request_id, "message": "unknown account or message"})
+                    elif action == "load_images":
+                        # Opt-in body image loading for the selected message only.
+                        email = cmd.get("account")
+                        msg_id = cmd.get("id")
+                        request_id = cmd.get("requestId")
+                        try:
+                            max_width = int(cmd.get("maxWidth", 0))
+                        except (TypeError, ValueError):
+                            max_width = 0
+                        if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
+                            try:
+                                payload = _full_message_payload(cfg, email, msg_id)
+                                if payload is None:
+                                    emit({"type": "message_images_error", "account": email, "id": msg_id,
+                                          "requestId": request_id, "message": "Message not found"})
+                                    continue
+                                _cleanup_image_cache()
+                                body_html = build_loaded_image_html(payload, email=email, msg_id=msg_id,
+                                                                    cfg=cfg, max_width=max_width)
+                                emit({"type": "message_images", "account": email, "id": msg_id,
+                                      "requestId": request_id, "bodyHtml": body_html})
+                            except ApiError as e:
+                                emit({"type": "message_images_error", "account": email, "id": msg_id,
+                                      "requestId": request_id, "message": format_api_error(e)})
+                            except NetworkError:
+                                emit({"type": "message_images_error", "account": email, "id": msg_id,
+                                      "requestId": request_id, "message": "Network error"})
+                            except Exception:
+                                emit({"type": "message_images_error", "account": email, "id": msg_id,
+                                      "requestId": request_id, "message": "Could not load images"})
+                        else:
+                            emit({"type": "message_images_error", "account": email, "id": msg_id,
                                   "requestId": request_id, "message": "unknown account or message"})
                     elif action == "open_attachment":
                         email = cmd.get("account")
