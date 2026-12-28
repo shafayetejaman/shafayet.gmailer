@@ -151,7 +151,7 @@ Keys:
 | `j` / `k` | next / previous email (auto-previews) |
 | `Shift+J` / `Shift+K` | scroll the preview body down / up (links use `http://` or `https://` only) |
 | `gg` / `G` | first / last |
-| `h` / `l` | previous / next account (switches to selected-account view) |
+| `Ctrl+H` / `Ctrl+L` | previous / next tab (cycles through "All" and all account tabs) |
 | `o` | open selected email in Gmail (correct account), then mark **all** matching unread as read (all accounts) |
 | `m` | mark selected email as read |
 | `A` | mark all matching unread as read (all accounts); also available via the "Mark all read (A)" button at the top right |
@@ -160,7 +160,7 @@ Keys:
 | `Esc` | close |
 
 Notes:
-- Account tabs (`All` plus one per account) are centered in the title bar; clicking a tab shows that account separately.
+- Account tabs (`All` plus one per account) show full email addresses and wrap to additional rows if needed; clicking a tab shows that account separately.
 - **Preview updates automatically on selection change; no `Enter` needed, and it never marks mail read.**
 - “Mark all read” applies to the same unread query used by the panel (`in:inbox is:unread -category:promotions -category:social`), across all configured accounts, including unread mail beyond the currently visible list.
 - If multiple code candidates are found, Gmailer asks you to choose.

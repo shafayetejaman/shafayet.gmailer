@@ -96,15 +96,6 @@ Item {
     selectedAccount = emails[0]
   }
 
-  function selectNextAccount(delta) {
-    var emails = accountEmails()
-    if (emails.length === 0) return
-    var idx = emails.indexOf(selectedAccount)
-    if (idx < 0) idx = 0
-    idx = (idx + delta + emails.length) % emails.length
-    selectedAccount = emails[idx]
-  }
-
   function saveSettings() {
     if (!_settingsLoaded) return
     settingsWriter.writeSettings()

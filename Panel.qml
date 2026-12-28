@@ -356,13 +356,16 @@ Item {
     listView.positionViewAtIndex(root.selectedIndex, ListView.Contain)
   }
 
-  function switchAccount(delta) {
-    if (!service) return
-    service.selectNextAccount(delta)
-    root.selectedAccount = service.selectedAccount
-    root.groupMode = "single"
-    root.selectedIndex = 0
-    rebuildMessages(false)
+  function cycleTab(delta) {
+    var emails = (service && service.accounts ? service.accounts : []).map(function(a) {
+      return a ? String(a.email || "") : ""
+    })
+    var tabs = ["__all__"].concat(emails)
+    var current = root.groupMode === "all" ? "__all__" : root.selectedAccount
+    var idx = tabs.indexOf(current)
+    if (idx < 0) idx = 0
+    idx = (idx + delta + tabs.length) % tabs.length
+    root.selectTab(tabs[idx])
   }
 
   function openSelectedInGmail() {
@@ -615,92 +618,68 @@ Item {
             Layout.fillWidth: true
             spacing: Style.spacing.md
 
-            RowLayout {
-              Layout.preferredWidth: 1
-              Layout.fillWidth: true
-              spacing: Style.spacing.sm
-              Text { textFormat: Text.PlainText; text: strings.t("title"); color: Commons.Color.menu.text; font.family: Style.font.family; font.pixelSize: root.fontTitle; font.bold: true }
-              Text { textFormat: Text.PlainText; text: "(" + String(service ? (service.totalUnreadText || service.totalUnread) : 0) + ")"; color: Util.alpha(Commons.Color.menu.text, 0.75); font.family: Style.font.family; font.pixelSize: root.fontBody }
-            }
-
-            // Account tabs centered in the title bar.
+            // Tabs keep their full label width and wrap instead of clipping emails.
             Item {
+              id: tabsArea
               Layout.fillWidth: true
-              Layout.preferredWidth: 2
-              Layout.preferredHeight: root.tabHeight
-              implicitHeight: root.tabHeight
+              Layout.alignment: Qt.AlignVCenter
+              implicitHeight: Math.max(root.tabHeight, tabsFlow.childrenRect.height)
 
-              Flickable {
-                id: tabsFlick
-                anchors.centerIn: parent
-                width: Math.min(parent.width, contentWidth)
-                height: parent.height
-                contentWidth: tabsRow.implicitWidth
-                clip: true
-                boundsBehavior: Flickable.StopAtBounds
+              Flow {
+                id: tabsFlow
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(6)
+                height: childrenRect.height
 
-                Row {
-                  id: tabsRow
-                  spacing: Style.space(6)
-                  height: parent.height
+                Button {
+                  foreground: Commons.Color.menu.text
+                  accent: Commons.Color.menu.selectedText
+                  fontFamily: Style.font.family
+                  fontSize: root.fontCaption
+                  horizontalPadding: Style.space(10)
+                  verticalPadding: Style.space(5)
+                  selected: root.groupMode === "all"
+                  bordered: true
+                  text: strings.t("tab.all") + " (" + String(service ? (service.totalUnreadText || service.totalUnread) : 0) + ")"
+                  onClicked: root.selectTab("__all__")
+                }
 
-                  Button {
+                Repeater {
+                  model: service ? service.accounts : []
+                  delegate: Button {
+                    required property var modelData
+                    readonly property string email: modelData ? String(modelData.email || "") : ""
+                    readonly property int unread: modelData ? Number(modelData.unreadCount || 0) : 0
+                    readonly property string unreadText: modelData && modelData.unreadCountText ? String(modelData.unreadCountText) : String(unread)
                     foreground: Commons.Color.menu.text
                     accent: Commons.Color.menu.selectedText
                     fontFamily: Style.font.family
                     fontSize: root.fontCaption
                     horizontalPadding: Style.space(10)
                     verticalPadding: Style.space(5)
-                    selected: root.groupMode === "all"
+                    selected: root.groupMode === "single" && root.selectedAccount === email
                     bordered: true
-                    text: strings.t("tab.all") + " (" + String(service ? (service.totalUnreadText || service.totalUnread) : 0) + ")"
-                    onClicked: root.selectTab("__all__")
-                  }
-
-                  Repeater {
-                    model: service ? service.accounts : []
-                    delegate: Button {
-                      required property var modelData
-                      readonly property string email: modelData ? String(modelData.email || "") : ""
-                      readonly property int unread: modelData ? Number(modelData.unreadCount || 0) : 0
-                      readonly property string unreadText: modelData && modelData.unreadCountText ? String(modelData.unreadCountText) : String(unread)
-                      foreground: Commons.Color.menu.text
-                      accent: Commons.Color.menu.selectedText
-                      fontFamily: Style.font.family
-                      fontSize: root.fontCaption
-                      horizontalPadding: Style.space(10)
-                      verticalPadding: Style.space(5)
-                      selected: root.groupMode === "single" && root.selectedAccount === email
-                      bordered: true
-                      text: email + " (" + unreadText + ")"
-                      onClicked: root.selectTab(email)
-                    }
+                    text: email + " (" + unreadText + ")"
+                    onClicked: root.selectTab(email)
                   }
                 }
               }
             }
 
-            // Top-right action, balanced against the title on the left so
-            // the account tabs stay centered.
-            Item {
-              Layout.fillWidth: true
-              Layout.preferredWidth: 1
+            Button {
               Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
-
-              Button {
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                foreground: Commons.Color.menu.text
-                accent: Commons.Color.menu.selectedText
-                bordered: true
-                borderSpec: Border.flat(Commons.Color.accent, Math.max(1, Style.normalBorderWidth))
-                fontFamily: Style.font.family
-                fontSize: root.fontCaption
-                horizontalPadding: Style.space(10)
-                verticalPadding: Style.space(5)
-                text: strings.t("action.markAllRead")
-                onClicked: root.markAllRead()
-              }
+              foreground: Commons.Color.menu.text
+              accent: Commons.Color.menu.selectedText
+              bordered: true
+              borderSpec: Border.flat(Commons.Color.accent, Math.max(1, Style.normalBorderWidth))
+              fontFamily: Style.font.family
+              fontSize: root.fontCaption
+              horizontalPadding: Style.space(10)
+              verticalPadding: Style.space(5)
+              text: strings.t("action.markAllRead")
+              onClicked: root.markAllRead()
             }
           }
 
@@ -1196,8 +1175,14 @@ Item {
           if (event.key === Qt.Key_K || event.key === Qt.Key_Up) { root.moveSelection(-1); event.accepted = true; return }
           if (event.key === Qt.Key_G && (event.modifiers & Qt.ShiftModifier)) { root.selectLast(); event.accepted = true; return }
           if (event.key === Qt.Key_G) { pendingG = true; event.accepted = true; return }
-          if (event.key === Qt.Key_H || event.key === Qt.Key_Left) { root.switchAccount(-1); event.accepted = true; return }
-          if (event.key === Qt.Key_L || event.key === Qt.Key_Right) { root.switchAccount(1); event.accepted = true; return }
+          // Ctrl+H / Ctrl+L cycle through all tabs (All + each account).
+          // Qt often reports Ctrl+H as Backspace carrying the BS (0x08) char.
+          var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+          var shift = (event.modifiers & Qt.ShiftModifier) !== 0
+          if (ctrl && !shift && (event.key === Qt.Key_H || (event.key === Qt.Key_Backspace && event.text && event.text.charCodeAt(0) === 8))) {
+            root.cycleTab(-1); event.accepted = true; return
+          }
+          if (ctrl && !shift && event.key === Qt.Key_L) { root.cycleTab(1); event.accepted = true; return }
           if (event.key === Qt.Key_O) { root.openSelectedInGmail(); event.accepted = true; return }
           if (event.key === Qt.Key_M) { root.markSelectedRead(); event.accepted = true; return }
           if (event.key === Qt.Key_A && (event.modifiers & Qt.ShiftModifier)) { root.markAllRead(); event.accepted = true; return }
