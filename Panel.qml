@@ -53,6 +53,10 @@ Item {
   property string imageRequestId: ""
   property string loadedBodyKey: ""
   property string loadedBodyHtml: ""
+  property int previewRetries: 0
+  // REQUEST_TIMEOUT in gmailer.py is 20s; allow a little slack before retrying.
+  readonly property int previewTimeoutMs: 30000
+  readonly property int imageTimeoutMs: 60000
   readonly property string imageCacheDir: service ? (service.settingsDir + "/images") : ((Quickshell.env("HOME") || "") + "/.local/state/omarchy/gmailer/images")
   property string attachmentStatus: ""
 
@@ -89,6 +93,8 @@ Item {
   function close() {
     root.codePickerOpen = false
     root.opened = false
+    previewLoadTimeout.stop()
+    imageLoadTimeout.stop()
     if (service && service.close) service.close()
   }
 
@@ -216,7 +222,9 @@ Item {
       root.imageRequestId = ""
       root.statusLine = strings.t("preview.loadFailed")
       statusTimer.restart()
+      return
     }
+    imageLoadTimeout.restart()
   }
 
   function previewAttachments() {
@@ -286,6 +294,19 @@ Item {
     previewRefreshTimer.restart()
   }
 
+  function sendPreviewRequest(msg) {
+    root.previewLoading = true
+    root.previewError = ""
+    root.previewRequestId = String(Date.now()) + "-" + Math.random().toString(16).slice(2)
+    if (!service || !service.requestMessageBody(msg.account, msg.id, root.previewRequestId)) {
+      root.previewLoading = false
+      root.previewRequestId = ""
+      root.previewError = strings.t("preview.loadFailed")
+      return
+    }
+    previewLoadTimeout.restart()
+  }
+
   function refreshPreview() {
     var msg = currentMessage()
     if (!msg) {
@@ -300,9 +321,13 @@ Item {
       root.imageRequestId = ""
       root.loadedBodyKey = ""
       root.loadedBodyHtml = ""
+      root.previewRetries = 0
+      previewLoadTimeout.stop()
+      imageLoadTimeout.stop()
       return
     }
     var key = previewKey(msg.account, msg.id)
+    if (key !== root.previewLoadingKey) root.previewRetries = 0
     // Don't restart an in-flight fetch, re-fetch a loaded body, or retry an
     // error just because a poll refreshed the message list.
     if (key === root.previewLoadingKey &&
@@ -324,15 +349,10 @@ Item {
     if (cached !== undefined && cached.attachments !== undefined) {
       root.previewRequestId = ""
       root.previewLoading = false
+      previewLoadTimeout.stop()
       return
     }
-    root.previewLoading = true
-    root.previewRequestId = String(Date.now()) + "-" + Math.random().toString(16).slice(2)
-    if (!service || !service.requestMessageBody(msg.account, msg.id, root.previewRequestId)) {
-      root.previewLoading = false
-      root.previewRequestId = ""
-      root.previewError = strings.t("preview.loadFailed")
-    }
+    root.sendPreviewRequest(msg)
   }
 
   function moveSelection(delta) {
@@ -445,6 +465,17 @@ Item {
 
   Connections {
     target: service
+    function onHelperReadyChanged() {
+      // Helper restarted and lost our in-flight request; retry immediately.
+      if (service && service.helperReady && root.previewLoading && root.previewRequestId !== "") {
+        root.previewRequestId = ""
+        root.previewLoading = false
+        previewLoadTimeout.stop()
+        var msg = root.currentMessage()
+        if (msg && root.previewAccount === msg.account && root.previewId === msg.id)
+          root.sendPreviewRequest(msg)
+      }
+    }
     function onAccountsChanged() { root.syncFromService(); root.rebuildMessages(true) }
     function onSelectedAccountChanged() { root.selectedAccount = service ? service.selectedAccount : ""; root.rebuildMessages(true) }
     function onStatusMessageChanged() {
@@ -502,6 +533,8 @@ Item {
       root.previewRequestId = ""
       root.previewLoading = false
       root.previewError = ""
+      root.previewRetries = 0
+      previewLoadTimeout.stop()
     }
     function onMessageBodyError(payload) {
       if (!payload) return
@@ -510,6 +543,7 @@ Item {
       root.previewRequestId = ""
       root.previewLoading = false
       root.previewError = payload.message && payload.message !== "" ? String(payload.message) : strings.t("preview.loadFailed")
+      previewLoadTimeout.stop()
     }
     function onMessageImages(payload) {
       if (!payload) return
@@ -519,12 +553,14 @@ Item {
       root.loadedBodyHtml = String(payload.bodyHtml || "")
       root.imagesLoading = false
       root.imagesLoaded = true
+      imageLoadTimeout.stop()
     }
     function onMessageImagesError(payload) {
       if (!payload) return
       if (payload.requestId && payload.requestId !== root.imageRequestId) return
       if (payload.account !== root.previewAccount || payload.id !== root.previewId) return
       root.imagesLoading = false
+      imageLoadTimeout.stop()
       root.statusLine = payload.message && payload.message !== "" ? String(payload.message) : strings.t("preview.loadFailed")
       statusTimer.restart()
     }
@@ -561,6 +597,40 @@ Item {
     interval: 150
     repeat: false
     onTriggered: root.refreshPreview()
+  }
+
+  // Never leave "Loading message…" on screen forever if a request is lost
+  // (e.g. helper crash/restart). Retry once, then surface an error.
+  Timer {
+    id: previewLoadTimeout
+    interval: root.previewTimeoutMs
+    repeat: false
+    onTriggered: {
+      if (!root.opened || !root.previewLoading || root.previewRequestId === "") return
+      root.previewRequestId = ""
+      root.previewLoading = false
+      var msg = root.currentMessage()
+      if (root.previewRetries < 1 && msg &&
+          root.previewAccount === msg.account && root.previewId === msg.id) {
+        root.previewRetries++
+        root.sendPreviewRequest(msg)
+      } else {
+        root.previewError = strings.t("preview.loadFailed")
+      }
+    }
+  }
+
+  Timer {
+    id: imageLoadTimeout
+    interval: root.imageTimeoutMs
+    repeat: false
+    onTriggered: {
+      if (!root.opened || !root.imagesLoading || root.imageRequestId === "") return
+      root.imagesLoading = false
+      root.imageRequestId = ""
+      root.statusLine = strings.t("preview.loadFailed")
+      statusTimer.restart()
+    }
   }
 
   Process {

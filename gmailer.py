@@ -79,6 +79,9 @@ IMAGE_CACHE_MAX_AGE = 24 * 3600
 IMAGE_CACHE_MAX_BYTES = 50 * 1024 * 1024
 IMAGE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 IMAGE_EXT_RE = re.compile(r"\.(?:png|jpe?g|gif|webp)$", re.I)
+METADATA_WORKERS = 6  # concurrent metadata fetches during startup/full sync
+_TOKEN_LOCK = threading.Lock()
+_EMIT_LOCK = threading.Lock()
 
 
 def eprint(msg: str) -> None:
@@ -87,8 +90,10 @@ def eprint(msg: str) -> None:
 
 
 def emit(obj: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with _EMIT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def _ensure_dir(path: Path) -> None:
@@ -107,7 +112,7 @@ def ensure_app_dir() -> None:
 
 def _safe_write_json(path: Path, data: Any) -> None:
     ensure_app_dir()
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_suffix(path.suffix + f".{threading.get_ident()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -284,32 +289,35 @@ def token_is_fresh(token: dict[str, Any], skew: int = 60) -> bool:
 
 
 def refresh_access_token(cfg: dict[str, Any], token: dict[str, Any]) -> dict[str, Any]:
-    refresh = token.get("refresh_token")
-    if not refresh:
-        raise ApiError(401, "missing refresh_token")
-    client_id = cfg.get("client_id", "")
-    client_secret = cfg.get("client_secret", "")
-    if not client_id or not client_secret:
-        raise ApiError(401, "missing OAuth client credentials")
-    resp = http_json("POST", TOKEN_URL, form={
-        "client_id": client_id,
-        "client_secret": client_secret,
-        "refresh_token": refresh,
-        "grant_type": "refresh_token",
-    })
-    new = dict(token)
-    if resp.get("access_token"):
-        new["access_token"] = resp["access_token"]
-    if resp.get("refresh_token"):
-        new["refresh_token"] = resp["refresh_token"]
-    expires_in = resp.get("expires_in", 3600)
-    try:
-        new["expires_at"] = int(time.time()) + int(expires_in)
-    except Exception:
-        new["expires_at"] = int(time.time()) + 3600
-    new["scope"] = resp.get("scope", token.get("scope", SCOPE))
-    new["token_type"] = resp.get("token_type", token.get("token_type", "Bearer"))
-    return new
+    # concurrent metadata fetches can all hit an expired token at once;
+    # serialize refreshes so only one token rotation is in flight.
+    with _TOKEN_LOCK:
+        refresh = token.get("refresh_token")
+        if not refresh:
+            raise ApiError(401, "missing refresh_token")
+        client_id = cfg.get("client_id", "")
+        client_secret = cfg.get("client_secret", "")
+        if not client_id or not client_secret:
+            raise ApiError(401, "missing OAuth client credentials")
+        resp = http_json("POST", TOKEN_URL, form={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh,
+            "grant_type": "refresh_token",
+        })
+        new = dict(token)
+        if resp.get("access_token"):
+            new["access_token"] = resp["access_token"]
+        if resp.get("refresh_token"):
+            new["refresh_token"] = resp["refresh_token"]
+        expires_in = resp.get("expires_in", 3600)
+        try:
+            new["expires_at"] = int(time.time()) + int(expires_in)
+        except Exception:
+            new["expires_at"] = int(time.time()) + 3600
+        new["scope"] = resp.get("scope", token.get("scope", SCOPE))
+        new["token_type"] = resp.get("token_type", token.get("token_type", "Bearer"))
+        return new
 
 
 def get_valid_token(cfg: dict[str, Any], email: str) -> dict[str, Any]:
@@ -2049,6 +2057,31 @@ def collect_new_ids(old_ids: set[str], new_ids: list[str]) -> list[str]:
     return [mid for mid in new_ids if mid not in old_ids]
 
 
+def fetch_metadata_for_ids(cfg: dict[str, Any], email: str, ids: list[str],
+                           existing: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Fetch metadata for unknown IDs concurrently, preserving order of ids."""
+    pending = [mid for mid in ids if mid not in existing]
+    if not pending:
+        return {}
+    workers = min(METADATA_WORKERS, len(pending))
+    if workers <= 1:
+        out = {}
+        for mid in pending:
+            msg = get_message_metadata(cfg, email, mid)
+            if msg:
+                out[mid] = msg
+        return out
+    from concurrent.futures import ThreadPoolExecutor
+    out: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [(mid, pool.submit(get_message_metadata, cfg, email, mid)) for mid in pending]
+        for mid, fut in futures:
+            msg = fut.result()
+            if msg:
+                out[mid] = msg
+    return out
+
+
 def full_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntime,
                       suppress_notifications: bool = False) -> list[dict[str, Any]]:
     """Full resync. Returns list of newly discovered message dicts eligible for notification evaluation."""
@@ -2056,14 +2089,13 @@ def full_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntim
     old_ids = set(rt.unread_ids)
     # Reuse metadata for messages we already have; only fetch unknown IDs.
     existing = {m.get("id"): m for m in rt.messages if isinstance(m.get("id"), str)}
+    fetched = fetch_metadata_for_ids(cfg, rt.email, ids, existing)
     messages: list[dict[str, Any]] = []
     for mid in ids:
         if mid in existing:
             messages.append(existing[mid])
-        else:
-            msg = get_message_metadata(cfg, rt.email, mid)
-            if msg:
-                messages.append(msg)
+        elif mid in fetched:
+            messages.append(fetched[mid])
     def key(m: dict[str, Any]) -> int:
         try:
             return int(m.get("internalDate") or "0")
@@ -2168,14 +2200,13 @@ def history_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRun
     ids = list_message_ids(cfg, rt.email)
     # Fetch metadata only for messages we don't already have; keep existing objects for stable display.
     existing = {m.get("id"): m for m in rt.messages if isinstance(m.get("id"), str)}
+    fetched = fetch_metadata_for_ids(cfg, rt.email, ids, existing)
     messages: list[dict[str, Any]] = []
     for mid in ids:
         if mid in existing:
             messages.append(existing[mid])
-        else:
-            msg = get_message_metadata(cfg, rt.email, mid)
-            if msg:
-                messages.append(msg)
+        elif mid in fetched:
+            messages.append(fetched[mid])
     def key(m: dict[str, Any]) -> int:
         try:
             return int(m.get("internalDate") or "0")
@@ -2386,8 +2417,13 @@ def daemon_loop() -> int:
     emit(build_state_payload(runtimes))
 
     last_poll = 0.0
+    # Read raw bytes from stdin, not sys.stdin.readline(): select() watches the
+    # OS fd, while Python's buffered text reader can swallow multiple lines in
+    # one read. Those buffered lines would never trigger select again and their
+    # requests (e.g. get_message_body) would hang indefinitely.
+    in_fd = sys.stdin.fileno()
     sel = selectors.DefaultSelector()
-    sel.register(sys.stdin, selectors.EVENT_READ)
+    sel.register(in_fd, selectors.EVENT_READ)
 
     def reload_config_and_runtimes() -> None:
         nonlocal cfg
@@ -2455,250 +2491,254 @@ def daemon_loop() -> int:
     # Notify about currently unread mail once on startup/restart so an existing
     # unread message isn't invisible until the next mail arrives. QML dedupes by
     # account+id for the session, and no state watermarks are changed here.
+    # Run in the background so a slow/failing full-body fetch never delays
+    # stdin commands such as get_message_body.
     if startup_notify_enabled():
-        for email, rt in sorted(runtimes.items()):
-            if rt.status != "ok":
-                continue
-            for m in rt.messages[:STARTUP_NOTIFY_LIMIT]:
-                mid = m.get("id")
-                if not isinstance(mid, str) or not mid:
+        notify_snapshot = [(email, rt.status, list(rt.messages[:STARTUP_NOTIFY_LIMIT]))
+                           for email, rt in sorted(runtimes.items())]
+        cfg_notify = cfg
+
+        def startup_notify() -> None:
+            for email, status, messages in notify_snapshot:
+                if status != "ok":
                     continue
-                ck = (email, mid)
-                msg = body_cache.get(ck)
-                if msg is None:
+                for m in messages:
+                    mid = m.get("id")
+                    if not isinstance(mid, str) or not mid:
+                        continue
                     try:
-                        msg = get_message_full(cfg, email, mid)
-                        if msg is not None:
-                            cache_full_message(email, mid, msg)
+                        msg = get_message_full(cfg_notify, email, mid)
                     except Exception:
                         msg = None
-                m_out = dict(m)
-                m_out["clickAction"] = code_action_from_codes(codes_from_full_message(msg))
-                emit({"type": "new_mail", "account": email, "message": m_out})
+                    m_out = dict(m)
+                    m_out["clickAction"] = code_action_from_codes(codes_from_full_message(msg))
+                    emit({"type": "new_mail", "account": email, "message": m_out})
 
-    pending_line = ""
+        threading.Thread(target=startup_notify, name="gmailer-startup-notify", daemon=True).start()
+
+    pending_bytes = b""
     while True:
-        timeout = 0.5
+        # Drain every complete line already buffered before blocking on select.
+        while b"\n" in pending_bytes:
+            raw_line, pending_bytes = pending_bytes.split(b"\n", 1)
+            raw = raw_line.strip()
+            if not raw:
+                continue
+            try:
+                cmd = json.loads(raw)
+            except Exception:
+                emit({"type": "error", "message": "invalid command"})
+                continue
+            if not isinstance(cmd, dict):
+                emit({"type": "error", "message": "invalid command"})
+                continue
+            action = cmd.get("cmd")
+            if action == "shutdown":
+                save_state(st)
+                return 0
+            elif action == "poll":
+                do_poll(force=True)
+            elif action == "list_accounts":
+                reload_config_and_runtimes()
+                emit({"type": "accounts", "accounts": list(runtimes.keys())})
+            elif action == "mark_read":
+                email = cmd.get("account")
+                msg_id = cmd.get("id")
+                if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
+                    try:
+                        mark_message_read(cfg, email, msg_id)
+                        rt = runtimes[email]
+                        rt.messages = [m for m in rt.messages if m.get("id") != msg_id]
+                        rt.unread_ids.discard(msg_id)
+                        rt.status = "ok"
+                        rt.error = ""
+                        try:
+                            rt.history_id = gmail_profile_history_id(cfg, email)
+                        except Exception:
+                            pass
+                        persist_account_runtime(st, rt)
+                        save_state(st)
+                        emit(build_state_payload(runtimes))
+                    except ApiError as e:
+                        runtimes[email].status = "auth_error" if e.status == 401 else "error"
+                        runtimes[email].error = format_api_error(e)
+                        emit(build_state_payload(runtimes))
+                    except NetworkError:
+                        runtimes[email].status = "error"
+                        runtimes[email].error = "Network error"
+                        emit(build_state_payload(runtimes))
+                else:
+                    emit({"type": "error", "message": "unknown account or message"})
+            elif action == "mark_all_read":
+                reload_config_and_runtimes()
+                errors = mark_all_read_all_accounts(cfg, runtimes)
+                for email, rt in runtimes.items():
+                    persist_account_runtime(st, rt)
+                save_state(st)
+                emit(build_state_payload(runtimes))
+                if errors:
+                    emit({"type": "info", "message": "Some accounts could not be fully marked read"})
+            elif action == "open_mark_all_read":
+                email = cmd.get("account")
+                msg_id = cmd.get("id")
+                if isinstance(email, str) and isinstance(msg_id, str):
+                    emit({"type": "open_url", "url": gmail_open_url(email, msg_id)})
+                reload_config_and_runtimes()
+                errors = mark_all_read_all_accounts(cfg, runtimes)
+                for eaddr, rt in runtimes.items():
+                    persist_account_runtime(st, rt)
+                save_state(st)
+                emit(build_state_payload(runtimes))
+                if errors:
+                    emit({"type": "info", "message": "Opened message, but some accounts could not be fully marked read"})
+            elif action == "copy_code":
+                # optional: helper can compute candidates; UI also can. Kept for completeness.
+                text = cmd.get("text") if isinstance(cmd.get("text"), str) else ""
+                candidates = extract_code_candidates(text)
+                emit({"type": "code_candidates", "candidates": candidates})
+            elif action == "get_code_candidates":
+                # Return code candidates for a specific message (reads full message body).
+                email = cmd.get("account")
+                msg_id = cmd.get("id")
+                request_id = cmd.get("requestId")
+                if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
+                    try:
+                        candidates = codes_for_message(cfg, email, msg_id)
+                        emit({"type": "code_candidates", "account": email, "id": msg_id, "requestId": request_id, "candidates": candidates})
+                    except ApiError as e:
+                        emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": format_api_error(e)})
+                    except NetworkError:
+                        emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Network error"})
+                    except Exception:
+                        emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Unexpected error"})
+                else:
+                    emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "unknown account or message"})
+            elif action == "get_message_body":
+                # Fetch (and cache) full message text for the Gmail-style preview.
+                # Reading never changes labels/read state. Coalesce duplicate
+                # requests for the same message while one is in flight.
+                email = cmd.get("account")
+                msg_id = cmd.get("id")
+                request_id = cmd.get("requestId")
+                if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
+                    cache_key = (email, msg_id)
+                    if cache_key in body_inflight:
+                        body_inflight[cache_key].append(request_id)
+                        continue
+                    msg = body_cache.get(cache_key)
+                    if msg is None:
+                        body_inflight[cache_key] = [request_id]
+                        err = ""
+                        try:
+                            msg = get_message_full(cfg, email, msg_id)
+                            if msg is None:
+                                err = "Message not found"
+                        except ApiError as e:
+                            err = format_api_error(e)
+                        except NetworkError:
+                            err = "Network error"
+                        except Exception:
+                            err = "Unexpected error"
+                        waiters = body_inflight.pop(cache_key, [request_id])
+                        if err:
+                            for rid in waiters:
+                                emit({"type": "message_body_error", "account": email, "id": msg_id,
+                                      "requestId": rid, "message": err})
+                            continue
+                        cache_full_message(email, msg_id, msg)
+                    else:
+                        waiters = [request_id]
+                    body_payload = {
+                        "type": "message_body",
+                        "account": email,
+                        "id": msg_id,
+                        "from": msg.get("from", ""),
+                        "to": msg.get("to", ""),
+                        "subject": msg.get("subject", ""),
+                        "date": msg.get("date", ""),
+                        "bodyText": msg.get("displayText", "") or msg.get("bodyText", "") or msg.get("snippet", ""),
+                        "bodyHtml": msg.get("displayHtml", ""),
+                        "hasImages": bool(msg.get("hasImages", False)),
+                        "attachments": msg.get("attachments", []) or [],
+                    }
+                    for rid in waiters:
+                        payload = dict(body_payload)
+                        payload["requestId"] = rid
+                        emit(payload)
+                else:
+                    emit({"type": "message_body_error", "account": email, "id": msg_id,
+                          "requestId": request_id, "message": "unknown account or message"})
+            elif action == "load_images":
+                # Opt-in body image loading for the selected message only.
+                email = cmd.get("account")
+                msg_id = cmd.get("id")
+                request_id = cmd.get("requestId")
+                try:
+                    max_width = int(cmd.get("maxWidth", 0))
+                except (TypeError, ValueError):
+                    max_width = 0
+                if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
+                    try:
+                        payload = _full_message_payload(cfg, email, msg_id)
+                        if payload is None:
+                            emit({"type": "message_images_error", "account": email, "id": msg_id,
+                                  "requestId": request_id, "message": "Message not found"})
+                            continue
+                        _cleanup_image_cache()
+                        body_html = build_loaded_image_html(payload, email=email, msg_id=msg_id,
+                                                            cfg=cfg, max_width=max_width)
+                        emit({"type": "message_images", "account": email, "id": msg_id,
+                              "requestId": request_id, "bodyHtml": body_html})
+                    except ApiError as e:
+                        emit({"type": "message_images_error", "account": email, "id": msg_id,
+                              "requestId": request_id, "message": format_api_error(e)})
+                    except NetworkError:
+                        emit({"type": "message_images_error", "account": email, "id": msg_id,
+                              "requestId": request_id, "message": "Network error"})
+                    except Exception:
+                        emit({"type": "message_images_error", "account": email, "id": msg_id,
+                              "requestId": request_id, "message": "Could not load images"})
+                else:
+                    emit({"type": "message_images_error", "account": email, "id": msg_id,
+                          "requestId": request_id, "message": "unknown account or message"})
+            elif action == "open_attachment":
+                email = cmd.get("account")
+                msg_id = cmd.get("id")
+                attachment = cmd.get("attachment") if isinstance(cmd.get("attachment"), dict) else {}
+                request_id = cmd.get("requestId")
+                download = bool(cmd.get("download"))
+                open_external = bool(cmd.get("openExternal", True))
+                if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes and isinstance(attachment, dict):
+                    try:
+                        path_out = materialize_attachment(cfg, email, msg_id, attachment, download=download)
+                        if download:
+                            emit({"type": "attachment_saved", "account": email, "id": msg_id, "requestId": request_id, "path": path_out, "filename": attachment.get("filename", "")})
+                        else:
+                            emit({"type": "attachment_ready", "account": email, "id": msg_id, "requestId": request_id, "path": path_out, "filename": attachment.get("filename", ""), "mimeType": attachment.get("mimeType", ""), "attachmentId": attachment.get("attachmentId", ""), "partId": attachment.get("partId", ""), "openExternal": open_external})
+                    except ApiError as e:
+                        emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": format_api_error(e)})
+                    except NetworkError:
+                        emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Network error"})
+                    except Exception:
+                        emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Could not open attachment"})
+                else:
+                    emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": "unknown attachment"})
+            else:
+                emit({"type": "error", "message": "unknown command"})
+
         # Wake when next poll due.
         now = time.time()
         due = max(0.0, POLL_INTERVAL - (now - last_poll))
-        timeout = min(timeout, due)
-        events = sel.select(timeout=timeout)
+        events = sel.select(timeout=min(0.5, due))
         if events:
             for key, _ in events:
-                if key.fileobj is sys.stdin:
-                    chunk = sys.stdin.readline()
-                    if chunk == "":
+                if key.fileobj == in_fd:
+                    chunk = os.read(in_fd, 65536)
+                    if not chunk:
                         return 0
-                    pending_line = chunk.strip()
-                    if not pending_line:
-                        pending_line = ""
-                        continue
-                    try:
-                        cmd = json.loads(pending_line)
-                    except Exception:
-                        emit({"type": "error", "message": "invalid command"})
-                        continue
-                    if not isinstance(cmd, dict):
-                        emit({"type": "error", "message": "invalid command"})
-                        continue
-                    action = cmd.get("cmd")
-                    if action == "shutdown":
-                        save_state(st)
-                        return 0
-                    elif action == "poll":
-                        do_poll(force=True)
-                    elif action == "list_accounts":
-                        reload_config_and_runtimes()
-                        emit({"type": "accounts", "accounts": list(runtimes.keys())})
-                    elif action == "mark_read":
-                        email = cmd.get("account")
-                        msg_id = cmd.get("id")
-                        if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
-                            try:
-                                mark_message_read(cfg, email, msg_id)
-                                rt = runtimes[email]
-                                rt.messages = [m for m in rt.messages if m.get("id") != msg_id]
-                                rt.unread_ids.discard(msg_id)
-                                rt.status = "ok"
-                                rt.error = ""
-                                try:
-                                    rt.history_id = gmail_profile_history_id(cfg, email)
-                                except Exception:
-                                    pass
-                                persist_account_runtime(st, rt)
-                                save_state(st)
-                                emit(build_state_payload(runtimes))
-                            except ApiError as e:
-                                runtimes[email].status = "auth_error" if e.status == 401 else "error"
-                                runtimes[email].error = format_api_error(e)
-                                emit(build_state_payload(runtimes))
-                            except NetworkError:
-                                runtimes[email].status = "error"
-                                runtimes[email].error = "Network error"
-                                emit(build_state_payload(runtimes))
-                        else:
-                            emit({"type": "error", "message": "unknown account or message"})
-                    elif action == "mark_all_read":
-                        reload_config_and_runtimes()
-                        errors = mark_all_read_all_accounts(cfg, runtimes)
-                        for email, rt in runtimes.items():
-                            persist_account_runtime(st, rt)
-                        save_state(st)
-                        emit(build_state_payload(runtimes))
-                        if errors:
-                            emit({"type": "info", "message": "Some accounts could not be fully marked read"})
-                    elif action == "open_mark_all_read":
-                        email = cmd.get("account")
-                        msg_id = cmd.get("id")
-                        if isinstance(email, str) and isinstance(msg_id, str):
-                            emit({"type": "open_url", "url": gmail_open_url(email, msg_id)})
-                        reload_config_and_runtimes()
-                        errors = mark_all_read_all_accounts(cfg, runtimes)
-                        for eaddr, rt in runtimes.items():
-                            persist_account_runtime(st, rt)
-                        save_state(st)
-                        emit(build_state_payload(runtimes))
-                        if errors:
-                            emit({"type": "info", "message": "Opened message, but some accounts could not be fully marked read"})
-                    elif action == "copy_code":
-                        # optional: helper can compute candidates; UI also can. Kept for completeness.
-                        text = cmd.get("text") if isinstance(cmd.get("text"), str) else ""
-                        candidates = extract_code_candidates(text)
-                        emit({"type": "code_candidates", "candidates": candidates})
-                    elif action == "get_code_candidates":
-                        # Return code candidates for a specific message (reads full message body).
-                        email = cmd.get("account")
-                        msg_id = cmd.get("id")
-                        request_id = cmd.get("requestId")
-                        if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
-                            try:
-                                candidates = codes_for_message(cfg, email, msg_id)
-                                emit({"type": "code_candidates", "account": email, "id": msg_id, "requestId": request_id, "candidates": candidates})
-                            except ApiError as e:
-                                emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": format_api_error(e)})
-                            except NetworkError:
-                                emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Network error"})
-                            except Exception:
-                                emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Unexpected error"})
-                        else:
-                            emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "unknown account or message"})
-                    elif action == "get_message_body":
-                        # Fetch (and cache) full message text for the Gmail-style preview.
-                        # Reading never changes labels/read state. Coalesce duplicate
-                        # requests for the same message while one is in flight.
-                        email = cmd.get("account")
-                        msg_id = cmd.get("id")
-                        request_id = cmd.get("requestId")
-                        if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
-                            cache_key = (email, msg_id)
-                            if cache_key in body_inflight:
-                                body_inflight[cache_key].append(request_id)
-                                continue
-                            msg = body_cache.get(cache_key)
-                            if msg is None:
-                                body_inflight[cache_key] = [request_id]
-                                err = ""
-                                try:
-                                    msg = get_message_full(cfg, email, msg_id)
-                                    if msg is None:
-                                        err = "Message not found"
-                                except ApiError as e:
-                                    err = format_api_error(e)
-                                except NetworkError:
-                                    err = "Network error"
-                                except Exception:
-                                    err = "Unexpected error"
-                                waiters = body_inflight.pop(cache_key, [request_id])
-                                if err:
-                                    for rid in waiters:
-                                        emit({"type": "message_body_error", "account": email, "id": msg_id,
-                                              "requestId": rid, "message": err})
-                                    continue
-                                cache_full_message(email, msg_id, msg)
-                            else:
-                                waiters = [request_id]
-                            body_payload = {
-                                "type": "message_body",
-                                "account": email,
-                                "id": msg_id,
-                                "from": msg.get("from", ""),
-                                "to": msg.get("to", ""),
-                                "subject": msg.get("subject", ""),
-                                "date": msg.get("date", ""),
-                                "bodyText": msg.get("displayText", "") or msg.get("bodyText", "") or msg.get("snippet", ""),
-                                "bodyHtml": msg.get("displayHtml", ""),
-                                "hasImages": bool(msg.get("hasImages", False)),
-                                "attachments": msg.get("attachments", []) or [],
-                            }
-                            for rid in waiters:
-                                payload = dict(body_payload)
-                                payload["requestId"] = rid
-                                emit(payload)
-                        else:
-                            emit({"type": "message_body_error", "account": email, "id": msg_id,
-                                  "requestId": request_id, "message": "unknown account or message"})
-                    elif action == "load_images":
-                        # Opt-in body image loading for the selected message only.
-                        email = cmd.get("account")
-                        msg_id = cmd.get("id")
-                        request_id = cmd.get("requestId")
-                        try:
-                            max_width = int(cmd.get("maxWidth", 0))
-                        except (TypeError, ValueError):
-                            max_width = 0
-                        if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
-                            try:
-                                payload = _full_message_payload(cfg, email, msg_id)
-                                if payload is None:
-                                    emit({"type": "message_images_error", "account": email, "id": msg_id,
-                                          "requestId": request_id, "message": "Message not found"})
-                                    continue
-                                _cleanup_image_cache()
-                                body_html = build_loaded_image_html(payload, email=email, msg_id=msg_id,
-                                                                    cfg=cfg, max_width=max_width)
-                                emit({"type": "message_images", "account": email, "id": msg_id,
-                                      "requestId": request_id, "bodyHtml": body_html})
-                            except ApiError as e:
-                                emit({"type": "message_images_error", "account": email, "id": msg_id,
-                                      "requestId": request_id, "message": format_api_error(e)})
-                            except NetworkError:
-                                emit({"type": "message_images_error", "account": email, "id": msg_id,
-                                      "requestId": request_id, "message": "Network error"})
-                            except Exception:
-                                emit({"type": "message_images_error", "account": email, "id": msg_id,
-                                      "requestId": request_id, "message": "Could not load images"})
-                        else:
-                            emit({"type": "message_images_error", "account": email, "id": msg_id,
-                                  "requestId": request_id, "message": "unknown account or message"})
-                    elif action == "open_attachment":
-                        email = cmd.get("account")
-                        msg_id = cmd.get("id")
-                        attachment = cmd.get("attachment") if isinstance(cmd.get("attachment"), dict) else {}
-                        request_id = cmd.get("requestId")
-                        download = bool(cmd.get("download"))
-                        open_external = bool(cmd.get("openExternal", True))
-                        if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes and isinstance(attachment, dict):
-                            try:
-                                path_out = materialize_attachment(cfg, email, msg_id, attachment, download=download)
-                                if download:
-                                    emit({"type": "attachment_saved", "account": email, "id": msg_id, "requestId": request_id, "path": path_out, "filename": attachment.get("filename", "")})
-                                else:
-                                    emit({"type": "attachment_ready", "account": email, "id": msg_id, "requestId": request_id, "path": path_out, "filename": attachment.get("filename", ""), "mimeType": attachment.get("mimeType", ""), "attachmentId": attachment.get("attachmentId", ""), "partId": attachment.get("partId", ""), "openExternal": open_external})
-                            except ApiError as e:
-                                emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": format_api_error(e)})
-                            except NetworkError:
-                                emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Network error"})
-                            except Exception:
-                                emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Could not open attachment"})
-                        else:
-                            emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": "unknown attachment"})
-                    else:
-                        emit({"type": "error", "message": "unknown command"})
-        else:
-            # timeout -> poll if due
-            if time.time() - last_poll >= POLL_INTERVAL:
-                do_poll(force=True)
+                    pending_bytes += chunk
+        elif time.time() - last_poll >= POLL_INTERVAL:
+            do_poll(force=True)
 
 
 def main(argv: list[str]) -> int:
