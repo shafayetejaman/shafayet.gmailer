@@ -147,7 +147,7 @@ class GmailerTests(unittest.TestCase):
         gmailer.gmail_get_valid = lambda method, path, cfg, email, params=None, data=None: fake.handler(method, path, cfg, email, params, data)
         self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
         cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
-        self.assertEqual(gmailer.code_action_for_message(cfg, "a@example.com", "m2"), "mark_read")
+        self.assertEqual(gmailer.code_action_for_message(cfg, "a@example.com", "m2"), "open")
         self.assertEqual(gmailer.codes_for_message(cfg, "a@example.com", "m2"), [])
 
     def test_code_action_several_codes(self):
@@ -224,7 +224,7 @@ class GmailerTests(unittest.TestCase):
         self.assertEqual(gmailer.load_state(), state_before)
         self.assertTrue(any("Could not fetch email" in b for _, b in notified))
 
-    def test_notify_click_no_code_marks_all_read_without_overwriting_state(self):
+    def test_notify_click_no_code_opens_panel_without_marking_read(self):
         fake = FakeApi()
         fake.messages["m2"]["payload"]["mimeType"] = "text/plain"
         fake.messages["m2"]["payload"]["body"] = {"data": gmailer.b64url(b"Just hi")}
@@ -238,14 +238,34 @@ class GmailerTests(unittest.TestCase):
         infos = []
         gmailer._notify_info = lambda s, b: infos.append((s, b))
         self.addCleanup(lambda: setattr(gmailer, "_notify_info", lambda *a, **k: None))
-        rc = gmailer.cmd_notify_click(type("A", (), {"account": "a@example.com", "message_id": "m2"})())
+        summoned = []
+        orig_summon = gmailer._summon_panel
+        gmailer._summon_panel = lambda payload: (summoned.append(payload), True)[1]
+        self.addCleanup(setattr, gmailer, "_summon_panel", orig_summon)
+        rc = gmailer.cmd_notify_click(type("A", (), {"account": "a@example.com", "message_id": "m2", "action": "open"})())
         self.assertEqual(rc, 0)
-        self.assertTrue(fake.batch_modified)
-        self.assertEqual(fake.batch_modified[0]["removeLabelIds"], ["UNREAD"])
-        self.assertIn("m2", fake.batch_modified[0]["ids"])
+        self.assertEqual(fake.batch_modified, [])
+        self.assertEqual(fake.modified, [])
         # must not overwrite helper/daemon state file
         self.assertEqual(gmailer.load_state(), state_before)
         self.assertEqual(infos, [])
+        self.assertEqual(summoned, [{"action": "open_message", "account": "a@example.com", "id": "m2"}])
+
+    def test_notify_click_open_action_does_not_fetch_email(self):
+        orig = gmailer.gmail_get_valid
+        def fail(*args, **kwargs):
+            raise AssertionError("open action should not fetch the email body")
+        gmailer.gmail_get_valid = fail
+        self.addCleanup(setattr, gmailer, "gmail_get_valid", orig)
+        cfg = {"client_id": "x", "client_secret": "y", "accounts": [{"email": "a@example.com"}]}
+        gmailer.save_config(cfg)
+        summoned = []
+        orig_summon = gmailer._summon_panel
+        gmailer._summon_panel = lambda payload: (summoned.append(payload), True)[1]
+        self.addCleanup(setattr, gmailer, "_summon_panel", orig_summon)
+        rc = gmailer.cmd_notify_click(type("A", (), {"account": "a@example.com", "message_id": "m2", "action": "open"})())
+        self.assertEqual(rc, 0)
+        self.assertEqual(summoned, [{"action": "open_message", "account": "a@example.com", "id": "m2"}])
 
     def test_notify_click_one_code_copies_without_marking_read(self):
         fake = FakeApi()

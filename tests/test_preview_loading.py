@@ -291,5 +291,129 @@ class PreviewLoadingTests(unittest.TestCase):
         self.assertLess(elapsed, 24 * 0.15 * 0.6, "hydration should be faster than sequential")
 
 
+    def test_slow_poll_does_not_stall_preview_requests(self):
+        # A poll that takes longer than POLL_INTERVAL must not block commands.
+        ids = ["m1"]
+        base, _ = make_fake_api(ids)
+        poll_started = threading.Event()
+        release_first = threading.Event()
+        first = [True]
+
+        def handler(method, path, cfg, email, params=None, data=None):
+            if path == "/messages" and first[0]:
+                first[0] = False
+                poll_started.set()
+                release_first.wait(timeout=5)
+            return base(method, path, cfg, email, params, data)
+
+        h = DaemonHarness(self, handler, [{"id": "m1"}])
+        try:
+            h.wait_for_events(lambda e: e["type"] == "state")
+            self.assertTrue(poll_started.wait(timeout=2), "initial poll never started")
+            t0 = time.monotonic()
+            os.write(h.in_w, (json.dumps({
+                "cmd": "get_message_body", "account": "a@example.com",
+                "id": "m1", "requestId": "p1",
+            }) + "\n").encode())
+            evs = h.wait_for_events(lambda e: e.get("type") == "message_body", timeout=3.0)
+            self.assertLess(time.monotonic() - t0, 1.5, "preview was blocked by slow poll")
+            self.assertEqual(evs[-1]["bodyText"], "Full body m1")
+        finally:
+            release_first.set()
+            h.close()
+
+    def test_refetch_cancels_old_poll_and_ignores_stale_results(self):
+        ids = ["m1"]
+        base, _ = make_fake_api(ids)
+        poll_started = threading.Event()
+        release_first = threading.Event()
+        list_calls = [0]
+
+        def handler(method, path, cfg, email, params=None, data=None):
+            if path == "/messages":
+                list_calls[0] += 1
+                if list_calls[0] == 1:
+                    poll_started.set()
+                    release_first.wait(timeout=5)
+            return base(method, path, cfg, email, params, data)
+
+        h = DaemonHarness(self, handler, [{"id": "m1"}])
+        try:
+            h.wait_for_events(lambda e: e["type"] == "state")
+            self.assertTrue(poll_started.wait(timeout=2), "initial poll never started")
+            os.write(h.in_w, b'{"cmd":"refetch"}\n')
+            h.wait_for_events(
+                lambda e: e["type"] == "state" and len((e.get("accounts") or [{}])[0].get("messages", [])) > 0,
+                timeout=3.0,
+            )
+            # Refetch must have started a second poll while the first is still in flight.
+            self.assertEqual(list_calls[0], 2)
+            release_first.set()
+            # Stale generation must not emit any final state.
+            time.sleep(0.25)
+            extra = []
+            while select.select([h.out_r], [], [], 0.05)[0]:
+                h.buf += os.read(h.out_r, 65536)
+            while b"\n" in h.buf:
+                line, h.buf = h.buf.split(b"\n", 1)
+                extra.append(json.loads(line))
+            self.assertEqual([e for e in extra if e.get("type") == "state"], [])
+        finally:
+            release_first.set()
+            h.close()
+
+    def test_startup_notify_click_action_opens_without_marking_read(self):
+        ids = ["m1"]
+        base, _ = make_fake_api(ids)
+        h = DaemonHarness(self, base, [{"id": "m1"}], notify_startup=True)
+        try:
+            evs = h.wait_for_events(lambda e: e.get("type") == "new_mail", timeout=3.0)
+            self.assertEqual(evs[-1]["message"]["clickAction"], "open")
+        finally:
+            h.close()
+
+    def test_cancel_all_fetches_aborts_slow_http_request(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                time.sleep(6)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        gen, cancel = gmailer._begin_fetch()
+        outcome = []
+
+        def run():
+            try:
+                with gmailer._fetch_scope(cancel):
+                    gmailer.http_json("GET", f"http://127.0.0.1:{server.server_port}/slow", timeout=20)
+                outcome.append("ok")
+            except gmailer.FetchCancelled:
+                outcome.append("cancelled")
+            except Exception as e:
+                outcome.append(type(e).__name__)
+            finally:
+                gmailer._end_fetch(gen)
+
+        t = threading.Thread(target=run, daemon=True)
+        t0 = time.monotonic()
+        t.start()
+        time.sleep(0.2)
+        self.assertEqual(gmailer.cancel_all_fetches(), 1)
+        t.join(timeout=4)
+        self.assertFalse(t.is_alive(), "cancelled HTTP request did not abort promptly")
+        self.assertEqual(outcome, ["cancelled"])
+        self.assertLess(time.monotonic() - t0, 4.0)
+
+
 if __name__ == "__main__":
     unittest.main()

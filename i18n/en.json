@@ -4,6 +4,7 @@
   "mode.single": "Selected account",
   "tab.all": "All",
   "action.markAllRead": "Mark all read (A)",
+  "action.refetch": "Refetch (r)",
   "preview.none": "No message selected",
   "preview.to": "to",
   "preview.loading": "Loading message…",
@@ -38,5 +39,6 @@
   "preview.open": "Open",
   "preview.preview": "Preview",
   "status.loadingPreview": "Loading preview…",
-  "status.previewReady": "Preview ready."
+  "status.previewReady": "Preview ready.",
+  "status.refetching": "Refreshing mail…"
 }

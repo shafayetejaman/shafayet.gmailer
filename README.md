@@ -16,13 +16,14 @@
 - `o` opens the selected message in Gmail (correct account) and then marks **all matching unread mail in all accounts** as read
 - `m` marks only the selected message as read
 - `A` marks all matching unread mail in all accounts as read
+- `r` cancels the in-flight poll/fetches and refetches all accounts from scratch (also resets the preview)
 - One desktop notification per genuinely new email (default sound), with a Gmail icon and a click action. No backlog notifications on first run or when adding an account, and no repeats after restart.
-- Notification click actions:
+- Notification click actions (never change read state):
   - **One code found**: copies it with `wl-copy` and leaves read state unchanged
-  - **No code found**: marks all matching unread mail in all accounts as read (same query as "mark all read")
+  - **No code found**: opens the panel focused on that email without marking anything read
   - **Several codes found**: opens the panel on that email with the code picker showing
   - If fetching the email or copying fails, nothing is marked read and an error notification is shown
-  - The notification tells you what a click will do ("Click to copy code", "Click to choose a code", or "Click to mark all read") and never displays the code
+  - The notification tells you what a click will do ("Click to copy code", "Click to choose a code", or "Click to open in Gmailer") and never displays the code
 - Optional voice notifications (off by default) announce **sender only** (never subject/body/codes)
 - `y` copies a detected verification code (digits only) to clipboard via `wl-copy`, using the same detector as notifications
 - `i` loads blocked body images for the currently selected message (same as the “Load images” button); loading resets when you select another email
@@ -157,6 +158,7 @@ Keys:
 | `A` | mark all matching unread as read (all accounts); also available via the "Mark all read (A)" button at the top right |
 | `y` | copy verification code (digits only) |
 | `i` | load blocked body images for the selected message |
+| `r` | cancel in-flight poll/fetches, refetch all accounts, and reload the preview |
 | `Esc` | close |
 
 Notes:
@@ -170,7 +172,7 @@ Notes:
 
 - Default: desktop notification (via `omarchy-notification-send`, Gmail icon) + sound for each newly detected unread email.
 - Layout matches Gmail's notifications: the account email is the source, the headline is `sender - subject` (fetched from Gmail's `From` and `Subject` metadata headers), and the body shows the snippet plus the click hint.
-- Clicking a notification runs `gmailer.py notify-click <account> <message-id>` through the notification's `--exec` argv (no shell, no code or email content passed). It inspects the subject and the **full** message body (plain-text and HTML parts are converted to plain text; HTML is never rendered and remote content is never loaded) using the same code detector as the panel's `y` key.
+- Clicking a notification runs `gmailer.py notify-click <account> <message-id> <action>` through the notification's `--exec` argv (no shell, no code or email content passed). For code actions it inspects the subject and the **full** message body (plain-text and HTML parts are converted to plain text; HTML is never rendered and remote content is never loaded) using the same code detector as the panel's `y` key; the `open` action simply focuses that email in the panel.
 - `notify-click` never writes the helper's `state.json`; the background helper picks up any read changes on its next poll.
 - No notifications for the initial backlog on first run or right after adding an account.
 - No repeat notifications for already-seen messages after restart.
@@ -210,7 +212,7 @@ Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mo
 - **No accounts configured**: run `auth setup` then `auth add`.
 - **Auth errors / 403**: confirm Gmail API is enabled, OAuth consent scope includes `gmail.modify`, and the account is authorized. If the app is in Testing, tokens may expire after 7 days (set to In production).
 - **Rate limits / network errors**: the helper backs off and retries; other accounts continue syncing. Status shows `Rate limited (429)` when Gmail throttles sync; preview errors show the API error too.
-- **Slow full-message detail**: polling uses incremental `history.list` (falling back to full resync only when needed), startup metadata hydration and notifications run concurrently so they don't stall preview requests, and preview requests are debounced and deduplicated in flight. If a request is lost (e.g. helper restart), the panel retries once and then shows an error instead of staying on "Loading message…". Each Gmail API call still takes ~0.5–0.8s, so a cold preview is not instantaneous; subsequent selections are served from the in-memory cache.
+- **Slow full-message detail**: polling, preview bodies, code lookups, image loads and attachments all run off the helper's stdin command loop, so a poll that exceeds the 10s interval can never leave the panel stuck on "Loading message…" or ignore `r`. Starting a refetch cancels every in-flight fetch (short socket timeouts + a generation check discard stale results) and starts a fresh full sync immediately; preview requests are debounced, deduplicated and cancelled on refetch. If a request is lost (e.g. helper restart), the panel retries once and then shows an error instead of staying on "Loading message…". Each Gmail API call still takes ~0.5–0.8s, so a cold preview is not instantaneous; subsequent selections are served from the in-memory cache.
 - **No notifications**: check your desktop notification settings / Do Not Disturb; also Gmailer suppresses backlog on first seed.
 - **No sound**: `canberra-gtk-play` may be missing or the sound theme may not provide `message-new-email`.
 - **Voice not speaking**: install/configure `spd-say` (speech-dispatcher) and enable `voiceEnabled` in settings.

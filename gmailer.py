@@ -6,6 +6,7 @@ Stdlib only. No network calls are made by QML; this process owns all Gmail I/O.
 Protocol (stdin/stdout, one JSON object per line):
   stdin commands:
     {"cmd":"poll"}                     # force poll now
+    {"cmd":"refetch"}                  # cancel in-flight fetches and full resync all accounts
     {"cmd":"load_images"}              # opt-in body image load, returns local cache paths
     {"cmd":"list_accounts"}
     {"cmd":"mark_read","account":"a@x","id":"msgid"}
@@ -30,11 +31,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import copy
 import hashlib
 import http.client
 import ipaddress
 import json
 import os
+import queue
 import re
 import secrets
 import selectors
@@ -82,6 +86,62 @@ IMAGE_EXT_RE = re.compile(r"\.(?:png|jpe?g|gif|webp)$", re.I)
 METADATA_WORKERS = 6  # concurrent metadata fetches during startup/full sync
 _TOKEN_LOCK = threading.Lock()
 _EMIT_LOCK = threading.Lock()
+
+# Cancellation for in-flight Gmail fetches (polls, preview bodies, code lookup).
+# Every fetch gets a generation and a cancel event. A refetch cancels all active
+# generations; http_json polls the event between short socket reads and stops
+# the request promptly instead of waiting for REQUEST_TIMEOUT.
+_FETCH_LOCK = threading.Lock()
+_FETCH_GEN = 0
+_ACTIVE_FETCHES: dict[int, threading.Event] = {}
+_FETCH_LOCAL = threading.local()
+
+
+class FetchCancelled(Exception):
+    pass
+
+
+def _begin_fetch() -> tuple[int, threading.Event]:
+    global _FETCH_GEN
+    with _FETCH_LOCK:
+        _FETCH_GEN += 1
+        gen = _FETCH_GEN
+        cancel = threading.Event()
+        _ACTIVE_FETCHES[gen] = cancel
+        return gen, cancel
+
+
+def _end_fetch(gen: int) -> None:
+    with _FETCH_LOCK:
+        _ACTIVE_FETCHES.pop(gen, None)
+
+
+def cancel_fetch(gen: int) -> bool:
+    with _FETCH_LOCK:
+        ev = _ACTIVE_FETCHES.get(gen)
+    if ev is None:
+        return False
+    ev.set()
+    return True
+
+
+def cancel_all_fetches() -> int:
+    """Signal every in-flight fetch to stop. Returns how many were active."""
+    with _FETCH_LOCK:
+        events = list(_ACTIVE_FETCHES.values())
+    for ev in events:
+        ev.set()
+    return len(events)
+
+
+@contextlib.contextmanager
+def _fetch_scope(cancel: threading.Event):
+    prev = getattr(_FETCH_LOCAL, "cancel", None)
+    _FETCH_LOCAL.cancel = cancel
+    try:
+        yield
+    finally:
+        _FETCH_LOCAL.cancel = prev
 
 
 def eprint(msg: str) -> None:
@@ -243,21 +303,63 @@ def http_json(method: str, url: str, *, params: dict[str, Any] | None = None,
         body = json.dumps(data).encode("utf-8")
         req_headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-    except urllib.error.HTTPError as e:
-        raw = e.read()
-        detail: Any
+    cancel = getattr(_FETCH_LOCAL, "cancel", None)
+    if cancel is not None:
+        # Short socket timeouts let a cancelled/superseded fetch abort quickly
+        # instead of holding the connection until REQUEST_TIMEOUT.
+        deadline = time.monotonic() + timeout
+        while True:
+            if cancel.is_set():
+                raise FetchCancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise NetworkError("timed out")
+            try:
+                with urllib.request.urlopen(req, timeout=min(2.0, remaining)) as resp:
+                    chunks = []
+                    while True:
+                        if cancel.is_set():
+                            raise FetchCancelled()
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+                break
+            except urllib.error.HTTPError as e:
+                raw = e.read()
+                detail: Any
+                try:
+                    detail = json.loads(raw.decode("utf-8", errors="replace"))
+                except Exception:
+                    detail = raw.decode("utf-8", errors="replace")[:500]
+                raise ApiError(e.code, detail) from None
+            except urllib.error.URLError as e:
+                if isinstance(e.reason, (TimeoutError, socket.timeout)):
+                    if cancel.is_set():
+                        raise FetchCancelled() from None
+                    continue
+                raise NetworkError(str(e.reason)) from None
+            except (TimeoutError, socket.timeout):
+                if cancel.is_set():
+                    raise FetchCancelled() from None
+                continue
+    else:
         try:
-            detail = json.loads(raw.decode("utf-8", errors="replace"))
-        except Exception:
-            detail = raw.decode("utf-8", errors="replace")[:500]
-        raise ApiError(e.code, detail) from None
-    except urllib.error.URLError as e:
-        raise NetworkError(str(e.reason)) from None
-    except (TimeoutError, socket.timeout) as e:
-        raise NetworkError(str(e)) from None
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            detail: Any
+            try:
+                detail = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                detail = raw.decode("utf-8", errors="replace")[:500]
+            raise ApiError(e.code, detail) from None
+        except urllib.error.URLError as e:
+            raise NetworkError(str(e.reason)) from None
+        except (TimeoutError, socket.timeout) as e:
+            raise NetworkError(str(e)) from None
     if not raw:
         return {}
     try:
@@ -1125,6 +1227,9 @@ def _fetch_https_image(url: str) -> bytes:
     deadline = time.monotonic() + IMAGE_REQUEST_TIMEOUT
     current = url
     for _ in range(IMAGE_MAX_REDIRECTS + 1):
+        cancel = getattr(_FETCH_LOCAL, "cancel", None)
+        if cancel is not None and cancel.is_set():
+            raise FetchCancelled()
         host, port, ips = _validate_image_url(current)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1361,6 +1466,9 @@ def build_loaded_image_html(payload: dict[str, Any], *, email: str = "", msg_id:
     count = 0
     attempted = 0
     for ref in refs:
+        cancel = getattr(_FETCH_LOCAL, "cancel", None)
+        if cancel is not None and cancel.is_set():
+            raise FetchCancelled()
         src = ref["src"]
         if src in seen:
             continue
@@ -1468,11 +1576,11 @@ def code_action_from_codes(codes: list[str]) -> str:
         return "copy"
     if len(codes) > 1:
         return "choose"
-    return "mark_read"
+    return "open"
 
 
 def code_action_for_message(cfg: dict[str, Any], email: str, msg_id: str) -> str:
-    """Return 'copy', 'choose', or 'mark_read' for a message. On failure, raises."""
+    """Return 'copy', 'choose', or 'open' for a message. On failure, raises."""
     return code_action_from_codes(codes_for_message(cfg, email, msg_id))
 
 
@@ -1821,12 +1929,24 @@ def cmd_auth_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _summon_panel(payload: dict[str, Any]) -> bool:
+    try:
+        import subprocess
+        subprocess.Popen([
+            "omarchy-shell", "shell", "summon", "shafayet.gmailer",
+            json.dumps(payload, ensure_ascii=False),
+        ])
+        return True
+    except Exception:
+        return False
+
+
 def cmd_notify_click(args: argparse.Namespace) -> int:
     """Handle a notification click.
 
     Important: this may run while the daemon is running. It must NOT overwrite the
-    daemon's state.json. It only performs Gmail API actions and local clipboard copy,
-    then emits desktop notifications for user feedback.
+    daemon's state.json. It only opens the panel on the clicked message or copies a
+    detected verification code; it never changes read state.
     """
     ensure_app_dir()
     cfg = load_config()
@@ -1836,21 +1956,32 @@ def cmd_notify_click(args: argparse.Namespace) -> int:
         _notify_error("Gmailer", "Missing notification target")
         return 2
 
-    try:
-        codes = codes_for_message(cfg, email, msg_id)
-    except ApiError as e:
-        _notify_error("Gmailer", f"Could not fetch email ({e.status})")
-        return 1
-    except NetworkError:
-        _notify_error("Gmailer", "Could not fetch email (network error)")
-        return 1
-    except Exception:
-        _notify_error("Gmailer", "Could not fetch email")
-        return 1
-
-    action = code_action_from_codes(codes)
+    action = args.action if getattr(args, "action", "") in ("copy", "choose", "open") else ""
+    codes: list[str] = []
+    if action != "open":
+        try:
+            codes = codes_for_message(cfg, email, msg_id)
+        except ApiError as e:
+            _notify_error("Gmailer", f"Could not fetch email ({e.status})")
+            return 1
+        except NetworkError:
+            _notify_error("Gmailer", "Could not fetch email (network error)")
+            return 1
+        except Exception:
+            _notify_error("Gmailer", "Could not fetch email")
+            return 1
+        if not action:
+            action = code_action_from_codes(codes)
 
     if action == "copy":
+        if not codes:
+            try:
+                codes = codes_for_message(cfg, email, msg_id)
+            except Exception:
+                codes = []
+        if len(codes) != 1:
+            _notify_error("Gmailer", "Could not copy code to clipboard")
+            return 1
         ok, err = copy_to_clipboard(codes[0])
         if not ok:
             _notify_error("Gmailer", "Could not copy code to clipboard")
@@ -1861,22 +1992,14 @@ def cmd_notify_click(args: argparse.Namespace) -> int:
     if action == "choose":
         # Ask the panel to show the code picker for this specific message.
         # The panel will fetch/copy via helper command and will not mark mail read.
-        try:
-            import subprocess
-            subprocess_args = [
-                "omarchy-shell", "shell", "summon", "shafayet.gmailer",
-                json.dumps({"action": "choose_code", "account": email, "id": msg_id}, ensure_ascii=False),
-            ]
-            subprocess.Popen(subprocess_args)
-        except Exception:
+        if not _summon_panel({"action": "choose_code", "account": email, "id": msg_id}):
             _notify_error("Gmailer", "Could not open Gmailer panel")
             return 1
         return 0
 
-    # no code -> mark all unread (all accounts) read, same filter as existing mark-all-read.
-    errors = mark_all_read_for_all_accounts_standalone(cfg)
-    if errors:
-        _notify_error("Gmailer", "Could not mark all mail as read")
+    # No code found: open the panel on this message without touching read state.
+    if not _summon_panel({"action": "open_message", "account": email, "id": msg_id}):
+        _notify_error("Gmailer", "Could not open Gmailer panel")
         return 1
     return 0
 
@@ -2072,14 +2195,27 @@ def fetch_metadata_for_ids(cfg: dict[str, Any], email: str, ids: list[str],
                 out[mid] = msg
         return out
     from concurrent.futures import ThreadPoolExecutor
+    cancel = getattr(_FETCH_LOCAL, "cancel", None)
     out: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [(mid, pool.submit(get_message_metadata, cfg, email, mid)) for mid in pending]
+        futures = []
+        for mid in pending:
+            if cancel is not None and cancel.is_set():
+                raise FetchCancelled()
+            if cancel is None:
+                futures.append((mid, pool.submit(get_message_metadata, cfg, email, mid)))
+            else:
+                futures.append((mid, pool.submit(_metadata_with_scope, cancel, cfg, email, mid)))
         for mid, fut in futures:
             msg = fut.result()
             if msg:
                 out[mid] = msg
     return out
+
+
+def _metadata_with_scope(cancel: threading.Event, cfg: dict[str, Any], email: str, mid: str) -> dict[str, Any]:
+    with _fetch_scope(cancel):
+        return get_message_metadata(cfg, email, mid)
 
 
 def full_sync_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntime,
@@ -2348,6 +2484,8 @@ def sync_one_account(cfg: dict[str, Any], st: dict[str, Any], rt: AccountRuntime
             rt.backoff_until = time.time() + rt.backoff_seconds
             rt.status = "backoff"
         return []
+    except FetchCancelled:
+        raise
     except NetworkError:
         rt.error = "Network error"
         rt.status = "backoff"
@@ -2393,6 +2531,22 @@ def configured_account_emails(cfg: dict[str, Any]) -> list[str]:
     return res
 
 
+def clone_runtime(rt: AccountRuntime) -> AccountRuntime:
+    out = AccountRuntime(rt.email)
+    out.status = rt.status
+    out.error = rt.error
+    out.backoff_until = rt.backoff_until
+    out.backoff_seconds = rt.backoff_seconds
+    out.history_id = rt.history_id
+    out.messages = copy.deepcopy(rt.messages)
+    out.unread_ids = set(rt.unread_ids)
+    out.known_ids = set(rt.known_ids)
+    out.seeded = rt.seeded
+    out.last_internal_date = rt.last_internal_date
+    out.messages_loaded = rt.messages_loaded
+    return out
+
+
 def daemon_loop() -> int:
     ensure_app_dir()
     cfg = load_config()
@@ -2404,7 +2558,17 @@ def daemon_loop() -> int:
 
     # In-memory only: fetched preview bodies, never written to state or logged.
     body_cache: dict[tuple[str, str], dict[str, Any]] = {}
-    body_inflight: dict[tuple[str, str], list[Any]] = {}
+    # cache_key -> (generation, waiters); stale generations are replaced on refetch.
+    body_inflight: dict[tuple[str, str], tuple[int, list[Any]]] = {}
+    body_fetch_lock = threading.Lock()  # serialize body fetches in arrival order
+    state_lock = threading.Lock()       # serialize state.json writes
+
+    def write_state(snapshot: dict[str, Any], cancel: threading.Event | None = None) -> bool:
+        with state_lock:
+            if cancel is not None and cancel.is_set():
+                return False
+            save_state(snapshot)
+            return True
 
     def cache_full_message(email: str, msg_id: str, msg: dict[str, Any]) -> None:
         ck = (email, msg_id)
@@ -2417,6 +2581,15 @@ def daemon_loop() -> int:
     emit(build_state_payload(runtimes))
 
     last_poll = 0.0
+    current_poll_gen = 0
+    active_poll: dict[str, Any] | None = None
+    active_poll_thread: threading.Thread | None = None
+    startup_notify_pending = startup_notify_enabled()
+    poll_results: queue.Queue[dict[str, Any]] = queue.Queue()
+
+    # Wake the main select loop when a background poll finishes.
+    wake_r, wake_w = os.pipe()
+
     # Read raw bytes from stdin, not sys.stdin.readline(): select() watches the
     # OS fd, while Python's buffered text reader can swallow multiple lines in
     # one read. Those buffered lines would never trigger select again and their
@@ -2424,6 +2597,7 @@ def daemon_loop() -> int:
     in_fd = sys.stdin.fileno()
     sel = selectors.DefaultSelector()
     sel.register(in_fd, selectors.EVENT_READ)
+    sel.register(wake_r, selectors.EVENT_READ)
 
     def reload_config_and_runtimes() -> None:
         nonlocal cfg
@@ -2439,85 +2613,330 @@ def daemon_loop() -> int:
             if email not in emails:
                 runtimes.pop(email, None)
 
-    def do_poll(force: bool = False) -> None:
-        nonlocal last_poll, st
-        reload_config_and_runtimes()
-        now = time.time()
-        if not force and (now - last_poll) < POLL_INTERVAL:
+    def cancel_active_fetches() -> None:
+        nonlocal active_poll, last_poll
+        cancel_all_fetches()
+        active_poll = None
+        # Schedule a fresh poll right away instead of waiting out the old interval.
+        last_poll = 0.0
+
+    def start_startup_notify(cfg_notify: dict[str, Any], notify_runtimes: dict[str, AccountRuntime]) -> None:
+        nonlocal startup_notify_pending
+        if not startup_notify_pending:
             return
-        last_poll = now
-        changed_any = False
-        for email, rt in list(runtimes.items()):
-            before = (rt.status, rt.error, [m.get("id") for m in rt.messages])
-            new_msgs = sync_one_account(cfg, st, rt)
-            after = (rt.status, rt.error, [m.get("id") for m in rt.messages])
-            if before != after or new_msgs:
-                changed_any = True
-            for m in new_msgs:
-                mid = m.get("id")
-                if isinstance(mid, str) and mid:
-                    click_action = "mark_read"
-                    try:
-                        codes, full = codes_and_full_message(cfg, email, mid)
-                        click_action = code_action_from_codes(codes)
-                        # Reuse this fetch for the auto-preview instead of
-                        # calling Gmail a second time for the same message.
-                        if full is not None:
-                            cache_full_message(email, mid, full)
-                    except Exception:
-                        click_action = "mark_read"
-                    m_out = dict(m)
-                    m_out["clickAction"] = click_action
-                    mark_notified(st, email, mid)
-                    # Keep notifiedIds persisted, but never advance the watermark here.
-                    persist_account_runtime(st, rt)
-                    emit({"type": "new_mail", "account": email, "message": m_out})
-            # Persist runtime state (including lastNotifiedInternalDate) after each
-            # successful sync. Failed polls set error/backoff and never advance it.
-            if rt.status == "ok":
-                acct_before = dict(account_state(st, email))
-                persist_account_runtime(st, rt)
-                acct_after = account_state(st, email)
-                if any(acct_before.get(k) != acct_after.get(k) for k in
-                       ("historyId", "knownIds", "seeded", "lastNotifiedInternalDate", "lastStatus", "lastError")):
-                    changed_any = True
-        if changed_any:
-            save_state(st)
-            emit(build_state_payload(runtimes))
-
-    # Initial poll immediately (seed happens here, no notifications for backlog/add due to state flags).
-    do_poll(force=True)
-
-    # Notify about currently unread mail once on startup/restart so an existing
-    # unread message isn't invisible until the next mail arrives. QML dedupes by
-    # account+id for the session, and no state watermarks are changed here.
-    # Run in the background so a slow/failing full-body fetch never delays
-    # stdin commands such as get_message_body.
-    if startup_notify_enabled():
+        startup_notify_pending = False
         notify_snapshot = [(email, rt.status, list(rt.messages[:STARTUP_NOTIFY_LIMIT]))
-                           for email, rt in sorted(runtimes.items())]
-        cfg_notify = cfg
+                           for email, rt in sorted(notify_runtimes.items())]
 
         def startup_notify() -> None:
-            for email, status, messages in notify_snapshot:
-                if status != "ok":
-                    continue
-                for m in messages:
-                    mid = m.get("id")
-                    if not isinstance(mid, str) or not mid:
-                        continue
-                    try:
-                        msg = get_message_full(cfg_notify, email, mid)
-                    except Exception:
-                        msg = None
-                    m_out = dict(m)
-                    m_out["clickAction"] = code_action_from_codes(codes_from_full_message(msg))
-                    emit({"type": "new_mail", "account": email, "message": m_out})
+            gen, cancel = _begin_fetch()
+            try:
+                with _fetch_scope(cancel):
+                    for email, status, messages in notify_snapshot:
+                        if status != "ok":
+                            continue
+                        for m in messages:
+                            if cancel.is_set():
+                                return
+                            mid = m.get("id")
+                            if not isinstance(mid, str) or not mid:
+                                continue
+                            try:
+                                msg = get_message_full(cfg_notify, email, mid)
+                            except FetchCancelled:
+                                return
+                            except Exception:
+                                msg = None
+                            if cancel.is_set():
+                                return
+                            m_out = dict(m)
+                            m_out["clickAction"] = code_action_from_codes(codes_from_full_message(msg))
+                            emit({"type": "new_mail", "account": email, "message": m_out})
+            finally:
+                _end_fetch(gen)
 
         threading.Thread(target=startup_notify, name="gmailer-startup-notify", daemon=True).start()
 
+    def poll_worker(gen: int, cancel: threading.Event, cfg_snap: dict[str, Any],
+                    st_snap: dict[str, Any], rt_snap: dict[str, AccountRuntime]) -> None:
+        try:
+            with _fetch_scope(cancel):
+                changed_any = False
+                new_mail_events: list[dict[str, Any]] = []
+                for email, rt in list(rt_snap.items()):
+                    if cancel.is_set():
+                        raise FetchCancelled()
+                    before = (rt.status, rt.error, [m.get("id") for m in rt.messages])
+                    new_msgs = sync_one_account(cfg_snap, st_snap, rt)
+                    if cancel.is_set():
+                        raise FetchCancelled()
+                    after = (rt.status, rt.error, [m.get("id") for m in rt.messages])
+                    if before != after or new_msgs:
+                        changed_any = True
+                    for m in new_msgs:
+                        mid = m.get("id")
+                        if isinstance(mid, str) and mid:
+                            click_action = "open"
+                            try:
+                                codes, full = codes_and_full_message(cfg_snap, email, mid)
+                                click_action = code_action_from_codes(codes)
+                                # Reuse this fetch for the auto-preview instead of
+                                # calling Gmail a second time for the same message.
+                                if full is not None:
+                                    cache_full_message(email, mid, full)
+                            except FetchCancelled:
+                                raise
+                            except Exception:
+                                click_action = "open"
+                            if cancel.is_set():
+                                raise FetchCancelled()
+                            m_out = dict(m)
+                            m_out["clickAction"] = click_action
+                            mark_notified(st_snap, email, mid)
+                            # Keep notifiedIds persisted, but never advance the watermark here.
+                            persist_account_runtime(st_snap, rt)
+                            changed_any = True
+                            new_mail_events.append({"type": "new_mail", "account": email, "message": m_out})
+                    # Persist runtime state (including lastNotifiedInternalDate) after each
+                    # successful sync. Failed polls set error/backoff and never advance it.
+                    if rt.status == "ok":
+                        acct_before = dict(account_state(st_snap, email))
+                        persist_account_runtime(st_snap, rt)
+                        acct_after = account_state(st_snap, email)
+                        if any(acct_before.get(k) != acct_after.get(k) for k in
+                               ("historyId", "knownIds", "seeded", "lastNotifiedInternalDate", "lastStatus", "lastError")):
+                            changed_any = True
+                if cancel.is_set():
+                    raise FetchCancelled()
+                events: list[dict[str, Any]] = []
+                if changed_any:
+                    if not write_state(st_snap, cancel):
+                        raise FetchCancelled()
+                    events.append(build_state_payload(rt_snap))
+                poll_results.put({"gen": gen, "st": st_snap, "runtimes": rt_snap,
+                                  "cfg": cfg_snap, "events": new_mail_events + events})
+                try:
+                    os.write(wake_w, b"x")
+                except OSError:
+                    pass
+        except FetchCancelled:
+            pass
+        except Exception:
+            # A cancelled/failed poll must never break the command loop.
+            if not cancel.is_set():
+                eprint("poll failed")
+        finally:
+            _end_fetch(gen)
+
+    def start_poll(full: bool = False) -> None:
+        """Start a cancellable poll off the command loop.
+
+        Individual polls never wait for stdin commands; pressing `r` (refetch)
+        cancels the active poll and starts a fresh full sync immediately.
+        """
+        nonlocal last_poll, current_poll_gen, active_poll
+        reload_config_and_runtimes()
+        if active_poll is not None and active_poll["thread"].is_alive():
+            if not full:
+                return
+            cancel_fetch(active_poll["gen"])
+        gen, cancel = _begin_fetch()
+        current_poll_gen = gen
+        last_poll = time.time()
+        cfg_snap = dict(cfg)
+        st_snap = copy.deepcopy(st)
+        rt_snap = {email: clone_runtime(rt) for email, rt in runtimes.items()}
+        if full:
+            # Explicit refetch forces a full resync (not incremental history)
+            # and ignores any backoff from previous failures.
+            for rt in rt_snap.values():
+                rt.messages_loaded = False
+                rt.backoff_until = 0.0
+                rt.backoff_seconds = 0.0
+        t = threading.Thread(target=poll_worker, args=(gen, cancel, cfg_snap, st_snap, rt_snap),
+                             name="gmailer-poll", daemon=True)
+        active_poll = {"gen": gen, "cancel": cancel, "thread": t}
+        t.start()
+
+    def apply_poll_results() -> None:
+        nonlocal st, runtimes, last_poll, active_poll
+        while True:
+            try:
+                res = poll_results.get_nowait()
+            except queue.Empty:
+                break
+            if res["gen"] != current_poll_gen:
+                continue
+            st = res["st"]
+            runtimes = res["runtimes"]
+            last_poll = time.time()
+            if active_poll is not None and active_poll["gen"] == res["gen"]:
+                active_poll = None
+            for ev in res["events"]:
+                emit(ev)
+            start_startup_notify(res["cfg"], runtimes)
+
+    def emit_message_body(email: str, msg_id: str, msg: dict[str, Any], waiters: list[Any]) -> None:
+        body_payload = {
+            "type": "message_body",
+            "account": email,
+            "id": msg_id,
+            "from": msg.get("from", ""),
+            "to": msg.get("to", ""),
+            "subject": msg.get("subject", ""),
+            "date": msg.get("date", ""),
+            "bodyText": msg.get("displayText", "") or msg.get("bodyText", "") or msg.get("snippet", ""),
+            "bodyHtml": msg.get("displayHtml", ""),
+            "hasImages": bool(msg.get("hasImages", False)),
+            "attachments": msg.get("attachments", []) or [],
+        }
+        for rid in waiters:
+            payload = dict(body_payload)
+            payload["requestId"] = rid
+            emit(payload)
+
+    def start_message_body_fetch(email: str, msg_id: str, request_id: Any) -> None:
+        # Fetch (and cache) full message text for the Gmail-style preview off the
+        # command loop. Reading never changes labels/read state. Coalesce duplicate
+        # requests for the same message while one is in flight.
+        cache_key = (email, msg_id)
+        cached = body_cache.get(cache_key)
+        if cached is not None:
+            emit_message_body(email, msg_id, cached, [request_id])
+            return
+        inflight = body_inflight.get(cache_key)
+        if inflight is not None:
+            inflight[1].append(request_id)
+            return
+        gen, cancel = _begin_fetch()
+        body_inflight[cache_key] = (gen, [request_id])
+        cfg_fetch = dict(cfg)
+
+        def worker() -> None:
+            try:
+                with body_fetch_lock:
+                    with _fetch_scope(cancel):
+                        full = get_message_full(cfg_fetch, email, msg_id)
+                if cancel.is_set():
+                    return
+                if full is None:
+                    emit({"type": "message_body_error", "account": email, "id": msg_id,
+                          "requestId": request_id, "message": "Message not found"})
+                    return
+                entry = body_inflight.get(cache_key)
+                waiters = entry[1] if entry is not None and entry[0] == gen else [request_id]
+                cache_full_message(email, msg_id, full)
+                emit_message_body(email, msg_id, full, waiters)
+            except FetchCancelled:
+                # If a refetch cleared body_inflight, the UI already reset and
+                # will ignore this requestId. Otherwise report so it never hangs.
+                entry = body_inflight.get(cache_key)
+                waiters = entry[1] if entry is not None and entry[0] == gen else []
+                for rid in waiters:
+                    emit({"type": "message_body_error", "account": email, "id": msg_id,
+                          "requestId": rid, "message": "Cancelled"})
+            except ApiError as e:
+                if not cancel.is_set():
+                    emit({"type": "message_body_error", "account": email, "id": msg_id,
+                          "requestId": request_id, "message": format_api_error(e)})
+            except NetworkError:
+                if not cancel.is_set():
+                    emit({"type": "message_body_error", "account": email, "id": msg_id,
+                          "requestId": request_id, "message": "Network error"})
+            except Exception:
+                if not cancel.is_set():
+                    emit({"type": "message_body_error", "account": email, "id": msg_id,
+                          "requestId": request_id, "message": "Unexpected error"})
+            finally:
+                _end_fetch(gen)
+                entry = body_inflight.get(cache_key)
+                if entry is not None and entry[0] == gen:
+                    body_inflight.pop(cache_key, None)
+
+        threading.Thread(target=worker, name="gmailer-preview", daemon=True).start()
+
+    def start_code_candidates_fetch(email: str, msg_id: str, request_id: Any) -> None:
+        gen, cancel = _begin_fetch()
+        cfg_fetch = dict(cfg)
+
+        def worker() -> None:
+            try:
+                with _fetch_scope(cancel):
+                    candidates = codes_for_message(cfg_fetch, email, msg_id)
+                if not cancel.is_set():
+                    emit({"type": "code_candidates", "account": email, "id": msg_id,
+                          "requestId": request_id, "candidates": candidates})
+            except FetchCancelled:
+                pass
+            except ApiError as e:
+                if not cancel.is_set():
+                    emit({"type": "code_candidates_error", "account": email, "id": msg_id,
+                          "requestId": request_id, "message": format_api_error(e)})
+            except NetworkError:
+                if not cancel.is_set():
+                    emit({"type": "code_candidates_error", "account": email, "id": msg_id,
+                          "requestId": request_id, "message": "Network error"})
+            except Exception:
+                if not cancel.is_set():
+                    emit({"type": "code_candidates_error", "account": email, "id": msg_id,
+                          "requestId": request_id, "message": "Unexpected error"})
+            finally:
+                _end_fetch(gen)
+
+        threading.Thread(target=worker, name="gmailer-code-lookup", daemon=True).start()
+
+    def start_cancellable(name: str, work, error_type: str, error_message: str,
+                          base: dict[str, Any]) -> None:
+        """Run a network command off the stdin loop so `r` can always cancel it."""
+        gen, cancel = _begin_fetch()
+
+        def worker() -> None:
+            try:
+                with _fetch_scope(cancel):
+                    events = work()
+                if not cancel.is_set():
+                    for ev in events:
+                        emit(ev)
+            except FetchCancelled:
+                pass
+            except ApiError as e:
+                if not cancel.is_set():
+                    emit(dict(base, type=error_type, message=format_api_error(e)))
+            except NetworkError:
+                if not cancel.is_set():
+                    emit(dict(base, type=error_type, message="Network error"))
+            except Exception:
+                if not cancel.is_set():
+                    emit(dict(base, type=error_type, message=error_message))
+            finally:
+                _end_fetch(gen)
+
+        threading.Thread(target=worker, name=name, daemon=True).start()
+
+    def shutdown() -> int:
+        cancel_active_fetches()
+        t = active_poll_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=1.8)
+        write_state(st)
+        sel.close()
+        try:
+            os.close(wake_r)
+            os.close(wake_w)
+        except OSError:
+            pass
+        return 0
+
+    # Initial poll immediately (seed happens here, no notifications for backlog/add
+    # due to state flags). It runs in the background so preview/refetch commands
+    # are answered immediately instead of waiting behind slow Gmail API calls.
+    start_poll(full=True)
+
     pending_bytes = b""
     while True:
+        apply_poll_results()
+        active_poll_thread = active_poll["thread"] if active_poll is not None else None
+
         # Drain every complete line already buffered before blocking on select.
         while b"\n" in pending_bytes:
             raw_line, pending_bytes = pending_bytes.split(b"\n", 1)
@@ -2534,14 +2953,17 @@ def daemon_loop() -> int:
                 continue
             action = cmd.get("cmd")
             if action == "shutdown":
-                save_state(st)
-                return 0
-            elif action == "poll":
-                do_poll(force=True)
+                return shutdown()
+            elif action == "refetch" or action == "poll":
+                cancel_active_fetches()
+                body_cache.clear()
+                body_inflight.clear()
+                start_poll(full=True)
             elif action == "list_accounts":
                 reload_config_and_runtimes()
                 emit({"type": "accounts", "accounts": list(runtimes.keys())})
             elif action == "mark_read":
+                cancel_active_fetches()
                 email = cmd.get("account")
                 msg_id = cmd.get("id")
                 if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
@@ -2557,7 +2979,7 @@ def daemon_loop() -> int:
                         except Exception:
                             pass
                         persist_account_runtime(st, rt)
-                        save_state(st)
+                        write_state(st)
                         emit(build_state_payload(runtimes))
                     except ApiError as e:
                         runtimes[email].status = "auth_error" if e.status == 401 else "error"
@@ -2570,27 +2992,29 @@ def daemon_loop() -> int:
                 else:
                     emit({"type": "error", "message": "unknown account or message"})
             elif action == "mark_all_read":
+                cancel_active_fetches()
                 reload_config_and_runtimes()
                 errors = mark_all_read_all_accounts(cfg, runtimes)
                 for email, rt in runtimes.items():
                     persist_account_runtime(st, rt)
-                save_state(st)
+                write_state(st)
                 emit(build_state_payload(runtimes))
                 if errors:
                     emit({"type": "info", "message": "Some accounts could not be fully marked read"})
             elif action == "open_mark_all_read":
+                cancel_active_fetches()
                 email = cmd.get("account")
                 msg_id = cmd.get("id")
                 if isinstance(email, str) and isinstance(msg_id, str):
                     emit({"type": "open_url", "url": gmail_open_url(email, msg_id)})
-                reload_config_and_runtimes()
-                errors = mark_all_read_all_accounts(cfg, runtimes)
-                for eaddr, rt in runtimes.items():
-                    persist_account_runtime(st, rt)
-                save_state(st)
-                emit(build_state_payload(runtimes))
-                if errors:
-                    emit({"type": "info", "message": "Opened message, but some accounts could not be fully marked read"})
+                    reload_config_and_runtimes()
+                    errors = mark_all_read_all_accounts(cfg, runtimes)
+                    for eaddr, rt in runtimes.items():
+                        persist_account_runtime(st, rt)
+                    write_state(st)
+                    emit(build_state_payload(runtimes))
+                    if errors:
+                        emit({"type": "info", "message": "Opened message, but some accounts could not be fully marked read"})
             elif action == "copy_code":
                 # optional: helper can compute candidates; UI also can. Kept for completeness.
                 text = cmd.get("text") if isinstance(cmd.get("text"), str) else ""
@@ -2602,69 +3026,15 @@ def daemon_loop() -> int:
                 msg_id = cmd.get("id")
                 request_id = cmd.get("requestId")
                 if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
-                    try:
-                        candidates = codes_for_message(cfg, email, msg_id)
-                        emit({"type": "code_candidates", "account": email, "id": msg_id, "requestId": request_id, "candidates": candidates})
-                    except ApiError as e:
-                        emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": format_api_error(e)})
-                    except NetworkError:
-                        emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Network error"})
-                    except Exception:
-                        emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Unexpected error"})
+                    start_code_candidates_fetch(email, msg_id, request_id)
                 else:
                     emit({"type": "code_candidates_error", "account": email, "id": msg_id, "requestId": request_id, "message": "unknown account or message"})
             elif action == "get_message_body":
-                # Fetch (and cache) full message text for the Gmail-style preview.
-                # Reading never changes labels/read state. Coalesce duplicate
-                # requests for the same message while one is in flight.
                 email = cmd.get("account")
                 msg_id = cmd.get("id")
                 request_id = cmd.get("requestId")
                 if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
-                    cache_key = (email, msg_id)
-                    if cache_key in body_inflight:
-                        body_inflight[cache_key].append(request_id)
-                        continue
-                    msg = body_cache.get(cache_key)
-                    if msg is None:
-                        body_inflight[cache_key] = [request_id]
-                        err = ""
-                        try:
-                            msg = get_message_full(cfg, email, msg_id)
-                            if msg is None:
-                                err = "Message not found"
-                        except ApiError as e:
-                            err = format_api_error(e)
-                        except NetworkError:
-                            err = "Network error"
-                        except Exception:
-                            err = "Unexpected error"
-                        waiters = body_inflight.pop(cache_key, [request_id])
-                        if err:
-                            for rid in waiters:
-                                emit({"type": "message_body_error", "account": email, "id": msg_id,
-                                      "requestId": rid, "message": err})
-                            continue
-                        cache_full_message(email, msg_id, msg)
-                    else:
-                        waiters = [request_id]
-                    body_payload = {
-                        "type": "message_body",
-                        "account": email,
-                        "id": msg_id,
-                        "from": msg.get("from", ""),
-                        "to": msg.get("to", ""),
-                        "subject": msg.get("subject", ""),
-                        "date": msg.get("date", ""),
-                        "bodyText": msg.get("displayText", "") or msg.get("bodyText", "") or msg.get("snippet", ""),
-                        "bodyHtml": msg.get("displayHtml", ""),
-                        "hasImages": bool(msg.get("hasImages", False)),
-                        "attachments": msg.get("attachments", []) or [],
-                    }
-                    for rid in waiters:
-                        payload = dict(body_payload)
-                        payload["requestId"] = rid
-                        emit(payload)
+                    start_message_body_fetch(email, msg_id, request_id)
                 else:
                     emit({"type": "message_body_error", "account": email, "id": msg_id,
                           "requestId": request_id, "message": "unknown account or message"})
@@ -2678,26 +3048,22 @@ def daemon_loop() -> int:
                 except (TypeError, ValueError):
                     max_width = 0
                 if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes:
-                    try:
-                        payload = _full_message_payload(cfg, email, msg_id)
+                    cfg_fetch = dict(cfg)
+
+                    def image_work() -> list[dict[str, Any]]:
+                        payload = _full_message_payload(cfg_fetch, email, msg_id)
                         if payload is None:
-                            emit({"type": "message_images_error", "account": email, "id": msg_id,
-                                  "requestId": request_id, "message": "Message not found"})
-                            continue
+                            return [{"type": "message_images_error", "account": email, "id": msg_id,
+                                     "requestId": request_id, "message": "Message not found"}]
                         _cleanup_image_cache()
                         body_html = build_loaded_image_html(payload, email=email, msg_id=msg_id,
-                                                            cfg=cfg, max_width=max_width)
-                        emit({"type": "message_images", "account": email, "id": msg_id,
-                              "requestId": request_id, "bodyHtml": body_html})
-                    except ApiError as e:
-                        emit({"type": "message_images_error", "account": email, "id": msg_id,
-                              "requestId": request_id, "message": format_api_error(e)})
-                    except NetworkError:
-                        emit({"type": "message_images_error", "account": email, "id": msg_id,
-                              "requestId": request_id, "message": "Network error"})
-                    except Exception:
-                        emit({"type": "message_images_error", "account": email, "id": msg_id,
-                              "requestId": request_id, "message": "Could not load images"})
+                                                            cfg=cfg_fetch, max_width=max_width)
+                        return [{"type": "message_images", "account": email, "id": msg_id,
+                                 "requestId": request_id, "bodyHtml": body_html}]
+
+                    start_cancellable("gmailer-images", image_work, "message_images_error",
+                                      "Could not load images",
+                                      {"account": email, "id": msg_id, "requestId": request_id})
                 else:
                     emit({"type": "message_images_error", "account": email, "id": msg_id,
                           "requestId": request_id, "message": "unknown account or message"})
@@ -2709,18 +3075,25 @@ def daemon_loop() -> int:
                 download = bool(cmd.get("download"))
                 open_external = bool(cmd.get("openExternal", True))
                 if isinstance(email, str) and isinstance(msg_id, str) and email in runtimes and isinstance(attachment, dict):
-                    try:
-                        path_out = materialize_attachment(cfg, email, msg_id, attachment, download=download)
+                    cfg_fetch = dict(cfg)
+
+                    def attachment_work() -> list[dict[str, Any]]:
+                        path_out = materialize_attachment(cfg_fetch, email, msg_id, attachment, download=download)
                         if download:
-                            emit({"type": "attachment_saved", "account": email, "id": msg_id, "requestId": request_id, "path": path_out, "filename": attachment.get("filename", "")})
-                        else:
-                            emit({"type": "attachment_ready", "account": email, "id": msg_id, "requestId": request_id, "path": path_out, "filename": attachment.get("filename", ""), "mimeType": attachment.get("mimeType", ""), "attachmentId": attachment.get("attachmentId", ""), "partId": attachment.get("partId", ""), "openExternal": open_external})
-                    except ApiError as e:
-                        emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": format_api_error(e)})
-                    except NetworkError:
-                        emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Network error"})
-                    except Exception:
-                        emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": "Could not open attachment"})
+                            return [{"type": "attachment_saved", "account": email, "id": msg_id,
+                                     "requestId": request_id, "path": path_out,
+                                     "filename": attachment.get("filename", "")}]
+                        return [{"type": "attachment_ready", "account": email, "id": msg_id,
+                                 "requestId": request_id, "path": path_out,
+                                 "filename": attachment.get("filename", ""),
+                                 "mimeType": attachment.get("mimeType", ""),
+                                 "attachmentId": attachment.get("attachmentId", ""),
+                                 "partId": attachment.get("partId", ""),
+                                 "openExternal": open_external}]
+
+                    start_cancellable("gmailer-attachment", attachment_work, "attachment_error",
+                                      "Could not open attachment",
+                                      {"account": email, "id": msg_id, "requestId": request_id})
                 else:
                     emit({"type": "attachment_error", "account": email, "id": msg_id, "requestId": request_id, "message": "unknown attachment"})
             else:
@@ -2728,18 +3101,20 @@ def daemon_loop() -> int:
 
         # Wake when next poll due.
         now = time.time()
-        due = max(0.0, POLL_INTERVAL - (now - last_poll))
-        events = sel.select(timeout=min(0.5, due))
+        due = POLL_INTERVAL - (now - last_poll)
+        if due <= 0 and (active_poll is None or not active_poll["thread"].is_alive()):
+            start_poll(full=False)
+            due = POLL_INTERVAL
+        events = sel.select(timeout=min(0.5, max(0.0, due)))
         if events:
             for key, _ in events:
                 if key.fileobj == in_fd:
                     chunk = os.read(in_fd, 65536)
                     if not chunk:
-                        return 0
+                        return shutdown()
                     pending_bytes += chunk
-        elif time.time() - last_poll >= POLL_INTERVAL:
-            do_poll(force=True)
-
+                elif key.fileobj == wake_r:
+                    os.read(wake_r, 65536)
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="gmailer.py")
@@ -2769,6 +3144,7 @@ def main(argv: list[str]) -> int:
     notify_click = sub.add_parser("notify-click", help="Handle notification click (internal)")
     notify_click.add_argument("account")
     notify_click.add_argument("message_id")
+    notify_click.add_argument("action", nargs="?", default="")
     notify_click.set_defaults(func=cmd_notify_click)
 
     args = parser.parse_args(argv)

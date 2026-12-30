@@ -54,8 +54,8 @@ Item {
   property string loadedBodyKey: ""
   property string loadedBodyHtml: ""
   property int previewRetries: 0
-  // REQUEST_TIMEOUT in gmailer.py is 20s; allow a little slack before retrying.
-  readonly property int previewTimeoutMs: 30000
+  // Fail/retry a stalled preview well before the 10s poll cadence becomes confusing.
+  readonly property int previewTimeoutMs: 12000
   readonly property int imageTimeoutMs: 60000
   readonly property string imageCacheDir: service ? (service.settingsDir + "/images") : ((Quickshell.env("HOME") || "") + "/.local/state/omarchy/gmailer/images")
   property string attachmentStatus: ""
@@ -66,6 +66,45 @@ Item {
   property string pendingCodeRequestId: ""
   property string pendingCodeAccount: ""
   property string pendingCodeMessageId: ""
+  property var pendingFocus: null
+
+  function applyPendingFocus() {
+    var p = root.pendingFocus
+    if (!p || root.messages.length === 0) return
+    var idx = Model.findIndexById(root.messages, p.account, p.id)
+    if (idx < 0) return
+    root.pendingFocus = null
+    root.selectedIndex = idx
+    listView.positionViewAtIndex(idx, ListView.Contain)
+    if (p.action === "choose_code") openCodePickerFor(p.account, p.id)
+  }
+
+  function focusPayload(payload) {
+    if (!payload || !payload.account || !payload.id) return
+    var account = String(payload.account)
+    var id = String(payload.id)
+    var idx = Model.findIndexById(root.messages, account, id)
+    if (idx < 0) {
+      // The notification's message may not be in the current list yet (e.g. the
+      // panel was opened before the first sync finished); refetch once and focus
+      // it as soon as it appears.
+      var prev = root.pendingFocus || {}
+      root.pendingFocus = {
+        account: account, id: id, action: String(payload.action || ""),
+        refetched: !!prev.refetched
+      }
+      if (payload.action === "open_message" && !root.pendingFocus.refetched &&
+          service && service.refetchNow) {
+        root.pendingFocus.refetched = true
+        service.refetchNow()
+      }
+      return
+    }
+    root.pendingFocus = null
+    root.selectedIndex = idx
+    listView.positionViewAtIndex(idx, ListView.Contain)
+    if (payload.action === "choose_code") openCodePickerFor(account, id)
+  }
 
   function open(payloadJson) {
     root.opened = true
@@ -80,14 +119,7 @@ Item {
 
     var payload = ({})
     try { payload = JSON.parse(payloadJson || "{}") } catch (e) { payload = ({}) }
-    if (payload && payload.action === "choose_code" && payload.account && payload.id) {
-      var idx = Model.findIndexById(root.messages, String(payload.account), String(payload.id))
-      if (idx >= 0) {
-        root.selectedIndex = idx
-        listView.positionViewAtIndex(idx, ListView.Contain)
-      }
-      openCodePickerFor(String(payload.account), String(payload.id))
-    }
+    focusPayload(payload)
   }
 
   function close() {
@@ -157,11 +189,13 @@ Item {
       var idx = Model.findIndexById(root.messages, prevAccount, prevId)
       if (idx >= 0) {
         root.selectedIndex = idx
+        applyPendingFocus()
         return
       }
     }
     if (root.selectedIndex >= root.messages.length) root.selectedIndex = root.messages.length - 1
     if (root.selectedIndex < 0) root.selectedIndex = 0
+    applyPendingFocus()
   }
 
   function currentMessage() {
@@ -292,6 +326,27 @@ Item {
 
   function schedulePreviewRefresh() {
     previewRefreshTimer.restart()
+  }
+
+  // Cancel the old poll/fetch in the helper and request fresh data for all accounts.
+  function refetch() {
+    root.statusLine = strings.t("status.refetching")
+    statusTimer.restart()
+    root.previewBodies = ({})
+    root.previewRequestId = ""
+    root.previewLoadingKey = ""
+    root.previewLoading = false
+    root.previewError = ""
+    root.previewRetries = 0
+    root.imagesLoaded = false
+    root.imagesLoading = false
+    root.imageRequestId = ""
+    root.loadedBodyKey = ""
+    root.loadedBodyHtml = ""
+    previewLoadTimeout.stop()
+    imageLoadTimeout.stop()
+    if (service && service.refetchNow) service.refetchNow()
+    root.refreshPreview()
   }
 
   function sendPreviewRequest(msg) {
@@ -1253,6 +1308,7 @@ Item {
             root.cycleTab(-1); event.accepted = true; return
           }
           if (ctrl && !shift && event.key === Qt.Key_L) { root.cycleTab(1); event.accepted = true; return }
+          if (event.key === Qt.Key_R && !ctrl && !shift && !(event.modifiers & Qt.AltModifier)) { root.refetch(); event.accepted = true; return }
           if (event.key === Qt.Key_O) { root.openSelectedInGmail(); event.accepted = true; return }
           if (event.key === Qt.Key_M) { root.markSelectedRead(); event.accepted = true; return }
           if (event.key === Qt.Key_A && (event.modifiers & Qt.ShiftModifier)) { root.markAllRead(); event.accepted = true; return }

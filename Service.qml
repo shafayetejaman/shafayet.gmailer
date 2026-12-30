@@ -143,7 +143,9 @@ Item {
     }
   }
 
-  function pollNow() { sendCommand({cmd: "poll"}) }
+  // Refetch cancels any in-flight poll/preview fetch and starts a fresh full sync.
+  function pollNow() { sendCommand({cmd: "refetch"}) }
+  function refetchNow() { sendCommand({cmd: "refetch"}) }
   function markRead(account, id) { sendCommand({cmd: "mark_read", account: account, id: id}) }
   function markAllRead() { sendCommand({cmd: "mark_all_read"}) }
   function openAndMarkAllRead(account, id) { sendCommand({cmd: "open_mark_all_read", account: account, id: id}) }
@@ -164,7 +166,7 @@ Item {
   function notifyActionText(action) {
     if (action === "copy") return "Click to copy code"
     if (action === "choose") return "Click to choose a code"
-    return "Click to mark all read"
+    return "Click to open in Gmailer"
   }
 
   function redactCodeLikeDigits(text) {
@@ -184,7 +186,8 @@ Item {
     var body = Model.neutralText((message && message.snippet) || "")
     var accountEmail = Model.neutralText(account || "")
     var messageId = String((message && message.id) || "")
-    var action = String((message && message.clickAction) || "mark_read")
+    var action = String((message && message.clickAction) || "open")
+    if (action !== "copy" && action !== "choose") action = "open"
     var actionText = notifyActionText(action)
     var codeDetected = (action === "copy" || action === "choose")
 
@@ -224,7 +227,7 @@ Item {
       "-t", "15000",
       summary,
       text,
-      "--exec", "python3", root.helperPath, "notify-click", accountEmail, messageId
+      "--exec", "python3", root.helperPath, "notify-click", accountEmail, messageId, action
     ])
 
     if (root.soundEnabled) playSound()
@@ -241,6 +244,22 @@ Item {
     if (name === "") name = "Unknown sender"
     // Never include subject/body/codes. Argument array only.
     Quickshell.execDetached(["spd-say", "--", "New email from " + name])
+  }
+
+  function notifyPendingUnread() {
+    if (root.totalUnread <= 0) return
+    var countText = String(root.totalUnreadText || root.totalUnread)
+    var label = root.totalUnread === 1 ? "unread email" : "unread emails"
+    Quickshell.execDetached([
+      "omarchy-notification-send",
+      "--app-name", "Gmailer",
+      "--image", root.pluginDir + "/gmail-icon.svg",
+      "-u", "normal",
+      "-t", "10000",
+      "Pending unread emails",
+      "You have " + countText + " pending " + label + ".",
+      "--exec", "omarchy-shell", "shell", "toggle", "shafayet.gmailer", "{}"
+    ])
   }
 
   function handleHelperLine(line) {
@@ -331,6 +350,15 @@ Item {
     id: statusClear
     interval: 5000
     onTriggered: root.statusMessage = ""
+  }
+
+  Timer {
+    id: pendingUnreadTimer
+    interval: 60000
+    repeat: true
+    running: true
+    triggeredOnStart: false
+    onTriggered: root.notifyPendingUnread()
   }
 
   // Read settings (plain file). No email secrets here.
