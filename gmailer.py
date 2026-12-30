@@ -304,62 +304,31 @@ def http_json(method: str, url: str, *, params: dict[str, Any] | None = None,
         req_headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     cancel = getattr(_FETCH_LOCAL, "cancel", None)
-    if cancel is not None:
-        # Short socket timeouts let a cancelled/superseded fetch abort quickly
-        # instead of holding the connection until REQUEST_TIMEOUT.
-        deadline = time.monotonic() + timeout
-        while True:
-            if cancel.is_set():
-                raise FetchCancelled()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise NetworkError("timed out")
-            try:
-                with urllib.request.urlopen(req, timeout=min(2.0, remaining)) as resp:
-                    chunks = []
-                    while True:
-                        if cancel.is_set():
-                            raise FetchCancelled()
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                    raw = b"".join(chunks)
-                break
-            except urllib.error.HTTPError as e:
-                raw = e.read()
-                detail: Any
-                try:
-                    detail = json.loads(raw.decode("utf-8", errors="replace"))
-                except Exception:
-                    detail = raw.decode("utf-8", errors="replace")[:500]
-                raise ApiError(e.code, detail) from None
-            except urllib.error.URLError as e:
-                if isinstance(e.reason, (TimeoutError, socket.timeout)):
-                    if cancel.is_set():
-                        raise FetchCancelled() from None
-                    continue
-                raise NetworkError(str(e.reason)) from None
-            except (TimeoutError, socket.timeout):
-                if cancel.is_set():
-                    raise FetchCancelled() from None
-                continue
-    else:
+    if cancel is not None and cancel.is_set():
+        raise FetchCancelled()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        detail: Any
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-        except urllib.error.HTTPError as e:
-            raw = e.read()
-            detail: Any
-            try:
-                detail = json.loads(raw.decode("utf-8", errors="replace"))
-            except Exception:
-                detail = raw.decode("utf-8", errors="replace")[:500]
-            raise ApiError(e.code, detail) from None
-        except urllib.error.URLError as e:
-            raise NetworkError(str(e.reason)) from None
-        except (TimeoutError, socket.timeout) as e:
-            raise NetworkError(str(e)) from None
+            detail = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            detail = raw.decode("utf-8", errors="replace")[:500]
+        raise ApiError(e.code, detail) from None
+    except urllib.error.URLError as e:
+        if cancel is not None and cancel.is_set():
+            raise FetchCancelled() from None
+        raise NetworkError(str(e.reason)) from None
+    except (TimeoutError, socket.timeout) as e:
+        if cancel is not None and cancel.is_set():
+            raise FetchCancelled() from None
+        raise NetworkError(str(e)) from None
+    except OSError as e:
+        if cancel is not None and cancel.is_set():
+            raise FetchCancelled() from None
+        raise NetworkError(str(e)) from None
     if not raw:
         return {}
     try:
@@ -2613,10 +2582,14 @@ def daemon_loop() -> int:
             if email not in emails:
                 runtimes.pop(email, None)
 
-    def cancel_active_fetches() -> None:
-        nonlocal active_poll, last_poll
+    def cancel_active_fetches(invalidate_poll: bool = True) -> None:
+        nonlocal active_poll, last_poll, current_poll_gen
         cancel_all_fetches()
         active_poll = None
+        if invalidate_poll:
+            # Prevent a just-cancelled poll from applying stale state after a
+            # local mutation (mark read) or an explicit refetch.
+            current_poll_gen += 1
         # Schedule a fresh poll right away instead of waiting out the old interval.
         last_poll = 0.0
 
