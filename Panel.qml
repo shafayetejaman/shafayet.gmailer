@@ -464,6 +464,7 @@ Item {
     service.markAllRead()
     root.statusLine = strings.t("status.markedAllRead")
     statusTimer.restart()
+    root.close()
   }
 
   function openCodePickerFor(account, messageId) {
