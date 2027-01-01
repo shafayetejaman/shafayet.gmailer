@@ -57,7 +57,7 @@ Item {
   // Fail/retry a stalled preview well before the 10s poll cadence becomes confusing.
   readonly property int previewTimeoutMs: 12000
   readonly property int imageTimeoutMs: 60000
-  readonly property string imageCacheDir: service ? (service.settingsDir + "/images") : ((Quickshell.env("HOME") || "") + "/.local/state/omarchy/gmailer/images")
+  readonly property string imageCacheDir: ((Quickshell.env("HOME") || "") + "/.local/state/omarchy/gmailer/images")
   property string attachmentStatus: ""
 
   onSelectedIndexChanged: root.schedulePreviewRefresh()

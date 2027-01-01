@@ -28,8 +28,33 @@ Item {
 
   readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace("file://", "")
   readonly property string helperPath: pluginDir + "/gmailer.py"
-  readonly property string settingsDir: (Quickshell.env("HOME") || "") + "/.local/state/omarchy/gmailer"
-  readonly property string settingsPath: settingsDir + "/plugin-settings.json"
+  readonly property string pluginId: "shafayet.gmailer"
+  readonly property string home: Quickshell.env("HOME") || ""
+  readonly property string shellConfigPath: (Quickshell.env("XDG_CONFIG_HOME") || home + "/.config") + "/omarchy/shell.json"
+
+  // Raw shell.json text fallback for hosts that don't expose shell.shellConfig.
+  property string shellConfigText: ""
+  readonly property var userShellConfig: {
+    var hostConfig = shell ? shell.shellConfig : null
+    if (hostConfig) return hostConfig
+    var text = root.shellConfigText
+    if (!text || !text.trim()) return null
+    try {
+      var parsed = JSON.parse(text)
+      return parsed && typeof parsed === "object" ? parsed : null
+    } catch (e) {
+      return null
+    }
+  }
+  readonly property var pluginSettings: {
+    var config = root.userShellConfig
+    var entries = config && Array.isArray(config.plugins) ? config.plugins : []
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i]
+      if (entry && String(entry.id || "") === pluginId) return entry
+    }
+    return {}
+  }
 
   property bool _settingsLoaded: false
   property var _seenNotificationKeys: ({})
@@ -96,15 +121,8 @@ Item {
     selectedAccount = emails[0]
   }
 
-  function saveSettings() {
-    if (!_settingsLoaded) return
-    settingsWriter.writeSettings()
-  }
-
-  function loadSettings() {
-    settingsReader.path = root.settingsPath
-  }
-
+  // Settings are read from ~/.config/omarchy/shell.json (plugins[] entry with id "shafayet.gmailer").
+  // This matches other Omarchy plugins and keeps UI prefs in the shared shell config.
   function applySettings(obj) {
     if (!obj || typeof obj !== "object") obj = {}
     if (typeof obj.soundEnabled === "boolean") root.soundEnabled = obj.soundEnabled
@@ -122,6 +140,8 @@ Item {
     _settingsLoaded = true
     ensureSelectedAccount()
   }
+
+  onPluginSettingsChanged: applySettings(pluginSettings)
 
   signal codeCandidates(string account, string messageId, var candidates, string requestId)
   signal codeCandidatesError(string account, string messageId, string message, string requestId)
@@ -361,51 +381,15 @@ Item {
     onTriggered: root.notifyPendingUnread()
   }
 
-  // Read settings (plain file). No email secrets here.
+  // Read settings from the shared shell config. Watched so saving shell.json hot-reloads settings.
   FileView {
-    id: settingsReader
-    path: root.settingsPath
+    id: shellConfigFile
+    path: root.shellConfigPath
     watchChanges: true
     printErrors: false
-    onLoaded: {
-      var obj = ({})
-      try { obj = JSON.parse(text()) } catch (e) { obj = ({}) }
-      root.applySettings(obj)
-    }
-    onLoadFailed: root.applySettings({})
+    onLoaded: root.shellConfigText = text()
+    onLoadFailed: root.shellConfigText = ""
     onFileChanged: reload()
-  }
-
-  // FileView cannot watch a file that doesn't exist yet, so watch the
-  // directory to pick up plugin-settings.json created after startup.
-  FileView {
-    path: root.settingsDir
-    watchChanges: true
-    printErrors: false
-    onFileChanged: settingsReader.reload()
-  }
-
-  // Persist settings safely (0600) without passing data through a shell.
-  Process {
-    id: settingsWriter
-    property string payload: "{}"
-    stdinEnabled: true
-    command: ["python3", "-c", "import os,sys,json; d=os.path.expanduser('~/.local/state/omarchy/gmailer'); os.makedirs(d,mode=0o700,exist_ok=True)\n"+
-      "p=os.path.join(d,'plugin-settings.json'); tmp=p+'.tmp'\n"+
-      "data=sys.stdin.read()\n"+
-      "fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)\n"+
-      "with os.fdopen(fd,'w',encoding='utf-8') as f: f.write(data)\n"+
-      "os.replace(tmp,p)\n"+
-      "os.chmod(p,0o600)\n"]
-    function writeSettings() {
-      payload = JSON.stringify({ soundEnabled: root.soundEnabled, voiceEnabled: root.voiceEnabled, selectedAccount: root.selectedAccount, previewFontSize: root.previewFontSize, uiFontSize: root.uiFontSize, notifyOnStartupUnread: root.notifyOnStartupUnread }) + "\n"
-      running = true
-    }
-    onStarted: {
-      write(payload)
-      stdinEnabled = false
-    }
-    onExited: stdinEnabled = true
   }
 
   Process {
@@ -434,7 +418,7 @@ Item {
     onTriggered: if (!helperProc.running) helperProc.running = true
   }
 
-  Component.onCompleted: loadSettings()
+  Component.onCompleted: applySettings(pluginSettings)
   Component.onDestruction: {
     try { sendCommand({cmd: "shutdown"}) } catch (e) {}
   }

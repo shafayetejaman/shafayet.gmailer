@@ -71,11 +71,16 @@ class DaemonHarness:
         gmailer.CONFIG_PATH = gmailer.SENSITIVE_DIR / "config.json"
         gmailer.TOKENS_DIR = gmailer.SENSITIVE_DIR / "tokens"
         gmailer.STATE_PATH = gmailer.STATE_DIR / "state.json"
+        shell_config_dir = root / ".config" / "omarchy"
+        shell_config_dir.mkdir(parents=True, exist_ok=True)
+        gmailer.SHELL_CONFIG_PATH = shell_config_dir / "shell.json"
         gmailer.ensure_app_dir()
         gmailer.CONFIG_PATH.write_text(json.dumps({"accounts": [{"email": "a@example.com"}]}))
-        (gmailer.STATE_DIR / "plugin-settings.json").write_text(
-            json.dumps({"notifyOnStartupUnread": notify_startup})
-        )
+        gmailer.SHELL_CONFIG_PATH.write_text(json.dumps({
+            "plugins": [
+                {"id": gmailer.PLUGIN_ID, "notifyOnStartupUnread": notify_startup}
+            ]
+        }))
         gmailer.save_state({"accounts": {"a@example.com": {
             "seeded": True, "historyId": history_id,
             "knownIds": [m["id"] for m in messages],

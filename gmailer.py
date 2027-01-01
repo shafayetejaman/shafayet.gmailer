@@ -61,6 +61,8 @@ STATE_DIR = Path(os.path.expanduser("~/.local/state/omarchy/gmailer"))
 CONFIG_PATH = SENSITIVE_DIR / "config.json"
 TOKENS_DIR = SENSITIVE_DIR / "tokens"
 STATE_PATH = STATE_DIR / "state.json"
+SHELL_CONFIG_PATH = Path(os.path.expanduser("~/.config/omarchy/shell.json"))
+PLUGIN_ID = "shafayet.gmailer"
 SCOPE = "https://www.googleapis.com/auth/gmail.modify"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -231,8 +233,17 @@ STARTUP_NOTIFY_LIMIT = 5
 
 
 def load_ui_settings() -> dict[str, Any]:
-    data = _read_json(STATE_DIR / "plugin-settings.json", {})
-    return data if isinstance(data, dict) else {}
+    """Read this plugin's settings from ~/.config/omarchy/shell.json (plugins[] entry)."""
+    data = _read_json(SHELL_CONFIG_PATH, {})
+    if not isinstance(data, dict):
+        return {}
+    plugins = data.get("plugins")
+    if not isinstance(plugins, list):
+        return {}
+    for entry in plugins:
+        if isinstance(entry, dict) and str(entry.get("id") or "") == PLUGIN_ID:
+            return entry
+    return {}
 
 
 def startup_notify_enabled() -> bool:

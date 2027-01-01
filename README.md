@@ -47,9 +47,10 @@ Runtime state (outside plugin folder, never committed):
 - `~/.ssh/omarchy/gmailer/` (directory `0700`, sensitive)
   - `config.json` (`0600`, OAuth client config + account list)
   - `tokens/<email>.json` (`0600`, OAuth tokens)
-- `~/.local/state/omarchy/gmailer/` (directory `0700`, non-sensitive local state/settings)
+- `~/.local/state/omarchy/gmailer/` (directory `0700`, non-sensitive local runtime state)
   - `state.json` (`0600`, history IDs / seen IDs / notification suppression state)
-  - `plugin-settings.json` (`0600`, small UI settings like sound/voice)
+- `~/.config/omarchy/shell.json` (shared Omarchy config)
+  - `plugins[]` entry with `"id": "shafayet.gmailer"` for UI settings (sound/voice, selected account, font sizes, `notifyOnStartupUnread`)
 
 ## Install / dev
 
@@ -178,19 +179,27 @@ Notes:
 - No repeat notifications for already-seen messages after restart.
 - Voice is **off by default** and announces sender only (never subject/body/codes).
 
-Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mode `0600`). You can edit it manually (changes are picked up live), e.g.:
+Settings are stored in the shared Omarchy shell config `~/.config/omarchy/shell.json` as this plugin's `plugins[]` entry (id `shafayet.gmailer`), matching other Omarchy plugins. Edit the entry and save; changes are picked up live (the service watches `shell.json`). Example:
 
 ```json
 {
-  "soundEnabled": true,
-  "voiceEnabled": false,
-  "selectedAccount": "you@gmail.com",
-  "previewFontSize": 15,
-  "uiFontSize": 15,
-  "notifyOnStartupUnread": true
+  "plugins": [
+    {
+      "id": "shafayet.gmailer",
+      "soundEnabled": true,
+      "voiceEnabled": false,
+      "selectedAccount": "you@gmail.com",
+      "previewFontSize": 15,
+      "uiFontSize": 15,
+      "notifyOnStartupUnread": true
+    }
+  ]
 }
 ```
 
+- `soundEnabled` (default `true`) plays a “new email” sound on notifications.
+- `voiceEnabled` (default `false`) announces sender only (never subject/body/codes).
+- `selectedAccount` selects which account is shown/focused in the panel (falls back to the first account).
 - `notifyOnStartupUnread` (default `true`) sends a notification for up to 5 newest unread messages when the helper starts/restarts, so existing unread mail isn't silent until the next email arrives. Set to `false` to only notify about mail arriving while the helper is running.
 - `previewFontSize` sets the preview body font size in pixels (default `15`, clamped to `10`–`30`).
 - `uiFontSize` overrides the size of all non-preview UI text (message list, tabs, subject/sender row, buttons, status, attachments, code picker) in pixels (default `15`, clamped to `10`–`30`). It scales the theme's font tokens (`caption`, `body-small`, `body`, `subtitle`, `title`) relative to the theme's base `body` size, so theme font settings still shape the hierarchy.
@@ -198,7 +207,7 @@ Settings are stored in `~/.local/state/omarchy/gmailer/plugin-settings.json` (mo
 ## Privacy / safety
 
 - OAuth client credentials and tokens are stored only in `~/.ssh/omarchy/gmailer/` (not in the plugin folder/repo).
-- Non-sensitive local state/UI settings are stored in `~/.local/state/omarchy/gmailer/`.
+- Non-sensitive runtime sync/seen state is stored in `~/.local/state/omarchy/gmailer/` (`state.json`). UI preferences live in `~/.config/omarchy/shell.json`.
 - The helper never logs tokens, message bodies, or verification codes.
 - Email content is treated as untrusted:
   - QML renders labels with `textFormat: Text.PlainText`; the preview body is sanitized into a safe Qt rich-text subset (never raw email HTML) in Python and re-checked in JS, preserving bold and relative font sizes while allowing only `http(s)` links
