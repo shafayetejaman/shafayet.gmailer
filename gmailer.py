@@ -1914,8 +1914,8 @@ def cmd_notify_click(args: argparse.Namespace) -> int:
     """Handle a notification click.
 
     Important: this may run while the daemon is running. It must NOT overwrite the
-    daemon's state.json. It only opens the panel on the clicked message or copies a
-    detected verification code; it never changes read state.
+    daemon's state.json. It opens the panel on the clicked message or copies a
+    detected verification code. Copying a code also marks the email as read via API.
     """
     ensure_app_dir()
     cfg = load_config()
@@ -1955,7 +1955,10 @@ def cmd_notify_click(args: argparse.Namespace) -> int:
         if not ok:
             _notify_error("Gmailer", "Could not copy code to clipboard")
             return 1
-        _notify_info("Gmailer", "Verification code copied")
+        try:
+            mark_message_read(cfg, email, msg_id)
+        except Exception:
+            pass
         return 0
 
     if action == "choose":

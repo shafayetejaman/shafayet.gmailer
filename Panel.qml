@@ -447,23 +447,17 @@ Item {
     var msg = currentMessage()
     if (!msg || !service) return
     service.openAndMarkAllRead(msg.account, msg.id)
-    root.statusLine = strings.t("status.opening")
-    statusTimer.restart()
   }
 
   function markSelectedRead() {
     var msg = currentMessage()
     if (!msg || !service) return
     service.markRead(msg.account, msg.id)
-    root.statusLine = strings.t("status.markedRead")
-    statusTimer.restart()
   }
 
   function markAllRead() {
     if (!service) return
     service.markAllRead()
-    root.statusLine = strings.t("status.markedAllRead")
-    statusTimer.restart()
     root.close()
   }
 
@@ -491,6 +485,8 @@ Item {
     var digits = String(code || "").replace(/[^0-9]/g, "")
     if (!digits) return
     copyProc.payload = digits
+    copyProc.targetAccount = root.pendingCodeAccount
+    copyProc.targetMessageId = root.pendingCodeMessageId
     copyProc.running = true
   }
 
@@ -498,6 +494,9 @@ Item {
     root.codePickerOpen = false
     root.codeChoices = []
     root.codePickerIndex = 0
+    root.pendingCodeAccount = ""
+    root.pendingCodeMessageId = ""
+    root.pendingCodeRequestId = ""
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
@@ -692,6 +691,8 @@ Item {
   Process {
     id: copyProc
     property string payload: ""
+    property string targetAccount: ""
+    property string targetMessageId: ""
     stdinEnabled: true
     command: ["wl-copy"]
     onStarted: {
@@ -701,8 +702,16 @@ Item {
     }
     onExited: function(code) {
       stdinEnabled = true
+      if (code === 0 && service && targetAccount !== "" && targetMessageId !== "") {
+        service.markRead(targetAccount, targetMessageId)
+      }
       root.statusLine = (code === 0) ? strings.t("status.copiedCode") : strings.t("status.copyFailed")
       statusTimer.restart()
+      targetAccount = ""
+      targetMessageId = ""
+      root.pendingCodeAccount = ""
+      root.pendingCodeMessageId = ""
+      root.pendingCodeRequestId = ""
       root.closeCodePicker()
     }
   }
